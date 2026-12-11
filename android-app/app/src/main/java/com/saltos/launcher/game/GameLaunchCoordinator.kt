@@ -42,7 +42,8 @@ class GameLaunchCoordinator(
     private val pluginRegistry: RendererPluginRegistry,
     private val sharedStorage: SharedGameStorage,
     private val manifestClient: MojangManifestClient = MojangManifestClient(),
-    private val modloaderEngine: ModloaderEngine = ModloaderEngine(manifestClient = manifestClient)
+    private val modloaderEngine: ModloaderEngine = ModloaderEngine(manifestClient = manifestClient),
+    private val bridgeAssetStager: SaltBridgeAssetStager = SaltBridgeAssetStager(context)
 ) {
     private val json = Json {
         encodeDefaults = true
@@ -72,6 +73,7 @@ class GameLaunchCoordinator(
         allowOfflineFallback: Boolean = false,
         requireClasspathFilesOnDisk: Boolean = true,
         logLevel: String = "info",
+        enableFramePacing: Boolean = true,
         targetFps: Int = 60
     ): Result<LaunchPlan> = withContext(Dispatchers.IO) {
         runCatching {
@@ -96,8 +98,11 @@ class GameLaunchCoordinator(
                 platform = platform
             )
 
-            // 5. Assemble deduplicated classpath (libraries + client JAR)
+            // 5. Stage SaltOS LWJGL bridge JAR and assemble deduplicated classpath
+            //    (bridge JAR prepended first, followed by libraries + client JAR)
+            val bridgeJarFile = bridgeAssetStager.stageBridgeJar()
             val classpathEntries = assembleClasspath(
+                bridgeJarFile = bridgeJarFile,
                 profile = profile,
                 requireFilesOnDisk = requireClasspathFilesOnDisk
             )
@@ -154,7 +159,7 @@ class GameLaunchCoordinator(
                 workingDir = layout.gameDir.canonicalPath,
                 resolutionScaleFactor = instanceConfig.resolution?.scaleFactor ?: 1.0f,
                 logLevel = logLevel,
-                enableFramePacing = true,
+                enableFramePacing = enableFramePacing,
                 targetFps = targetFps.coerceIn(30, 240)
             )
 
@@ -308,11 +313,19 @@ class GameLaunchCoordinator(
     }
 
     private fun assembleClasspath(
+        bridgeJarFile: File,
         profile: ResolvedLaunchProfile,
         requireFilesOnDisk: Boolean
     ): List<String> {
         val entries = LinkedHashSet<String>()
         val missingFiles = mutableListOf<String>()
+
+        // Prepend saltos-lwjgl-bridge.jar as the FIRST classpath entry so
+        // com.saltos.lwjgl.SaltGlfwBridge is always resolvable by the game JVM.
+        if (requireFilesOnDisk && !bridgeJarFile.isFile) {
+            missingFiles += bridgeJarFile.path
+        }
+        entries += bridgeJarFile.canonicalPath
 
         for (library in profile.deduplicatedLibraries) {
             val artifact = manifestClient.resolveLibraryArtifact(library) ?: continue
@@ -347,6 +360,7 @@ class GameLaunchCoordinator(
         pluginSoFile: File
     ): List<String> {
         val candidates = listOfNotNull(
+            context.applicationInfo?.nativeLibraryDir?.let(::File),
             libJvmFile.parentFile,
             libJvmFile.parentFile?.parentFile,
             File(runtimeRoot, "lib"),
@@ -412,11 +426,14 @@ class GameLaunchCoordinator(
 
         // Core Android/SaltOS runtime properties
         val runtimeRoot = File(runtime.installDirPath).canonicalPath
+        val nativeSearchPaths = libraryPaths.joinToString(File.pathSeparator)
         args += "-Djava.home=$runtimeRoot"
-        args += "-Djava.library.path=${libraryPaths.joinToString(File.pathSeparator)}"
+        args += "-Djava.library.path=$nativeSearchPaths"
+        args += "-Dorg.lwjgl.librarypath=$nativeSearchPaths"
         args += "-Duser.dir=${placeholders["game_directory"]}"
         args += "-Dsaltos.instance.id=${config.id}"
         args += "-Dsaltos.renderer.plugin=${plugin.id}"
+        args += "-Dsaltos.lwjgl.bridge=true"
 
         // Profile-defined JVM arguments with placeholder substitution
         val substitutedProfileArgs = profile.resolvedJvmArgs.map { substitutePlaceholders(it, placeholders) }

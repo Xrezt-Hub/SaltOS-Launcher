@@ -1,11 +1,26 @@
 // Copyright (c) 2026 Xrezt-Hub. All rights reserved.
-// Proprietary and confidential. Unauthorized copying or distribution is strictly prohibited.
+// Proprietary and confidential. Unauthorized copying, distribution, or strictly prohibited.
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
+}
+
+evaluationDependsOn(":lwjgl-bridge")
+
+val generatedSaltosBridgeAssetsDir = layout.buildDirectory.dir("generated/saltosBridgeAssets")
+val lwjglBridgeJarTask = project(":lwjgl-bridge").tasks.named("jar")
+
+val stageLwjglBridgeJar by tasks.registering(Copy::class) {
+    group = "saltos"
+    description = "Stages saltos-lwjgl-bridge.jar into generated Android assets without dirtying source trees."
+    dependsOn(lwjglBridgeJarTask)
+    from(lwjglBridgeJarTask) {
+        include("saltos-lwjgl-bridge.jar")
+    }
+    into(layout.buildDirectory.dir("generated/saltosBridgeAssets/bridge"))
 }
 
 android {
@@ -24,6 +39,12 @@ android {
         ndk {
             // 64-bit ABIs only for modern Android and 16 KB ELF page alignment compliance
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(generatedSaltosBridgeAssetsDir)
         }
     }
 
@@ -67,6 +88,10 @@ android {
     }
 }
 
+tasks.named("preBuild") {
+    dependsOn(stageLwjglBridgeJar)
+}
+
 dependencies {
     // Internal SaltOS Launcher modules (100% Proprietary)
     implementation(project(":mc-engine"))
@@ -80,6 +105,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
