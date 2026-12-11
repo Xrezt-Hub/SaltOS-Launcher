@@ -267,6 +267,9 @@ pub struct EglState {
     pub swap_interval: i32,
 }
 
+// SAFETY: Access to `EglState` is synchronized exclusively by the `BRIDGE_STATE` mutex.
+unsafe impl Send for EglState {}
+
 impl Default for EglState {
     fn default() -> Self {
         Self {

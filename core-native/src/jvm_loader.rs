@@ -356,9 +356,11 @@ pub fn launch_in_process_jvm(config: &JvmLaunchConfig) -> Result<(), JvmLoaderEr
     unsafe {
         let invoke_iface = *raw_vm;
         if !invoke_iface.is_null() {
-            let destroy_rc = ((*invoke_iface).DestroyJavaVM)(raw_vm);
-            if destroy_rc != JNI_OK {
-                log::warn!("DestroyJavaVM returned non-zero status: {destroy_rc}");
+            if let Some(destroy_fn) = (*invoke_iface).DestroyJavaVM {
+                let destroy_rc = destroy_fn(raw_vm);
+                if destroy_rc != JNI_OK {
+                    log::warn!("DestroyJavaVM returned non-zero status: {destroy_rc}");
+                }
             }
         }
     }
