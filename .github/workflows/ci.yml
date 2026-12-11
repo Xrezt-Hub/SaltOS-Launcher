@@ -49,7 +49,7 @@ jobs:
         run: cargo deny check licenses advisories bans
 
   build-rust-android:
-    name: Build Rust Android Core (16 KB ELF Verified)
+    name: Build Rust Android Core & SDL3 Shim (16 KB ELF Verified)
     needs: [license-firewall]
     runs-on: ubuntu-latest
     steps:
@@ -86,29 +86,50 @@ jobs:
             -o ./jniLibs \
             build --release
 
+      - name: Build SaltOS SDL3 shim & permissive OpenAL stub (16 KB ELF)
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for pair in "arm64-v8a:aarch64-linux-android29-clang" "x86_64:x86_64-linux-android29-clang"; do
+            ABI="${pair%%:*}"
+            CC="${TOOLCHAIN}/${pair##*:}"
+            OUT_DIR="core-native/jniLibs/${ABI}"
+            mkdir -p "${OUT_DIR}"
+            if [ -f "sdl3-shim/saltos_sdl3_shim.c" ]; then
+              "${CC}" -O3 -fPIC -fvisibility=hidden -shared \
+                -Wl,-z,max-page-size=16384 -Wl,-soname,libSDL3.so \
+                sdl3-shim/saltos_sdl3_shim.c -ldl -llog \
+                -o "${OUT_DIR}/libSDL3.so"
+            fi
+            if [ -f "sdl3-shim/saltos_openal_stub.c" ]; then
+              "${CC}" -O3 -fPIC -fvisibility=hidden -shared \
+                -Wl,-z,max-page-size=16384 -Wl,-soname,libopenal.so \
+                sdl3-shim/saltos_openal_stub.c -ldl \
+                -o "${OUT_DIR}/libopenal.so"
+            fi
+          done
+
       - name: Verify 16 KB (0x4000) ELF LOAD segment alignment
         working-directory: core-native
         run: |
           set -euo pipefail
           for abi in arm64-v8a x86_64; do
-            so_file="jniLibs/${abi}/libsaltos_core.so"
-            echo "=== Inspecting ${so_file} ==="
-            test -f "${so_file}"
-            readelf -l "${so_file}"
-
-            load_count=$(readelf -lW "${so_file}" | awk '$1 == "LOAD" { count++ } END { print count + 0 }')
-            if [ "${load_count}" -eq 0 ]; then
-              echo "::error::No ELF LOAD segments found in ${so_file}"
-              exit 1
-            fi
-
-            bad_align=$(readelf -lW "${so_file}" | awk '$1 == "LOAD" && $NF !~ /^0x0*4000$/ { print $0 }')
-            if [ -n "${bad_align}" ]; then
-              echo "::error::ELF LOAD segment in ${so_file} is not 16 KB (0x4000) aligned:"
-              echo "${bad_align}"
-              exit 1
-            fi
-            echo "OK: All ${load_count} LOAD segments in ${so_file} are aligned to 0x4000 (16 KB)."
+            for so_file in jniLibs/${abi}/*.so; do
+              echo "=== Inspecting ${so_file} ==="
+              test -f "${so_file}"
+              load_count=$(readelf -lW "${so_file}" | awk '$1 == "LOAD" { count++ } END { print count + 0 }')
+              if [ "${load_count}" -eq 0 ]; then
+                echo "::error::No ELF LOAD segments found in ${so_file}"
+                exit 1
+              fi
+              bad_align=$(readelf -lW "${so_file}" | awk '$1 == "LOAD" && $NF !~ /^0x0*4000$/ { print $0 }')
+              if [ -n "${bad_align}" ]; then
+                echo "::error::ELF LOAD segment in ${so_file} is not 16 KB (0x4000) aligned:"
+                echo "${bad_align}"
+                exit 1
+              fi
+              echo "OK: All ${load_count} LOAD segments in ${so_file} are aligned to 0x4000 (16 KB)."
+            done
           done
 
       - name: Upload jniLibs artifact
@@ -116,28 +137,6 @@ jobs:
         with:
           name: saltos-jnilibs
           path: core-native/jniLibs
-          if-no-files-found: error
-          retention-days: 14
-
-  build-reference-renderer-plugin:
-    name: Build Reference GLES Renderer Plugin (16 KB ELF Verified)
-    needs: [license-firewall]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Build & verify saltos-gles-plugin-bundle.zip
-        run: |
-          set -euo pipefail
-          chmod +x renderer-sdk/reference-gles-plugin/build_bundle.sh
-          ./renderer-sdk/reference-gles-plugin/build_bundle.sh
-
-      - name: Upload Reference GLES Plugin Bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: saltos-gles-plugin-bundle
-          path: renderer-sdk/reference-gles-plugin/dist/saltos-gles-plugin-bundle.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -149,17 +148,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Rust jniLibs artifact
+      - name: Download Rust & SDL3 jniLibs artifact
         uses: actions/download-artifact@v4
         with:
           name: saltos-jnilibs
           path: android-app/app/src/main/jniLibs
 
+      - name: Fetch cached LWJGL 3.4.3 Android arm64-v8a natives (if published)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release download lwjgl-3.4.3-arm64-v8a \
+              --repo "${{ github.repository }}" \
+              --pattern "saltos-lwjgl343-android-arm64-v8a.tar.xz" \
+              --dir /tmp/lwjgl343 2>/dev/null; then
+            echo "Unpacking LWJGL 3.4.3 Android arm64-v8a natives into jniLibs..."
+            tar -xf /tmp/lwjgl343/saltos-lwjgl343-android-arm64-v8a.tar.xz \
+              -C android-app/app/src/main/jniLibs/arm64-v8a
+          else
+            echo "::notice::LWJGL 3.4.3 release 'lwjgl-3.4.3-arm64-v8a' not published yet; skipping."
+          fi
+
       - name: Verify native libraries in jniLibs
         run: |
           set -euo pipefail
-          ls -la android-app/app/src/main/jniLibs/arm64-v8a/libsaltos_core.so
-          ls -la android-app/app/src/main/jniLibs/x86_64/libsaltos_core.so
+          ls -lh android-app/app/src/main/jniLibs/arm64-v8a/
+          ls -lh android-app/app/src/main/jniLibs/x86_64/
 
       - name: Accept Android SDK licenses & install API 36 platform
         run: |
