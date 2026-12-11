@@ -210,12 +210,13 @@ class MainActivity : ComponentActivity() {
         if (instancesDir.isDirectory) {
             runCatching {
                 instancesDir.walkTopDown()
-                    .maxDepth(4)
+                    .maxDepth(5)
                     .filter { file ->
                         file.isFile && (
                             file.name == "saltos-jvm.log" ||
                                 file.name == "latest.log" ||
-                                (file.name.startsWith("hs_err") && file.name.endsWith(".log"))
+                                (file.name.startsWith("hs_err") && file.name.endsWith(".log")) ||
+                                (file.name.startsWith("crash-") && file.name.endsWith(".txt"))
                             )
                     }
                     .forEach { results += it }
@@ -235,20 +236,23 @@ class MainActivity : ComponentActivity() {
     private fun readNewerGameSessionLog(): String? {
         val newerFiles = findGameLogFiles()
             .filter { it.lastModified() > lastDisplayedGameLogMs && it.length() > 0L }
-            .sortedBy { file ->
-                when {
-                    file.name.startsWith("hs_err") -> 0
-                    file.name == "saltos-jvm.log" -> 1
-                    file.name == "latest.log" -> 2
-                    else -> 3
-                }
-            }
+            .sortedWith(
+                compareBy<File> { file ->
+                    when {
+                        file.name.startsWith("crash-") -> 0
+                        file.name.startsWith("hs_err") -> 1
+                        file.name == "saltos-jvm.log" -> 2
+                        file.name == "latest.log" -> 3
+                        else -> 4
+                    }
+                }.thenByDescending { it.lastModified() }
+            )
         if (newerFiles.isEmpty()) return null
 
         val maxModified = newerFiles.maxOf { it.lastModified() }
         lastDisplayedGameLogMs = maxOf(lastDisplayedGameLogMs, maxModified)
 
-        val sections = newerFiles.mapNotNull { file ->
+        val sections = newerFiles.take(4).mapNotNull { file ->
             runCatching {
                 val text = file.readText(Charsets.UTF_8).trim()
                 if (text.isBlank()) return@runCatching null

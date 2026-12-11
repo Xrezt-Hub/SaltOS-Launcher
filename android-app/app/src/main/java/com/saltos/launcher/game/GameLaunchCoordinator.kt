@@ -29,6 +29,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.zip.ZipFile
 
 /**
  * Coordinates all pre-launch resolution across `:mc-engine`, [RuntimePackageManager], and
@@ -108,8 +109,11 @@ class GameLaunchCoordinator(
             )
             val classpathString = classpathEntries.joinToString(separator = File.pathSeparator)
 
-            // 6. Resolve native library search paths (runtime lib dirs + instance natives + plugin dir)
+            // 6. Stage APK-bundled Bionic natives (e.g. libjnidispatch.so) for HotSpot dlopen
+            //    and collect ordered native library search paths
+            val stagedApkNativesDir = stageBundledApkNatives()
             val libraryPaths = collectLibrarySearchPaths(
+                stagedApkNativesDir = stagedApkNativesDir,
                 runtimeRoot = File(runtime.installDirPath),
                 libJvmFile = libJvmFile,
                 layout = layout,
@@ -353,13 +357,54 @@ class GameLaunchCoordinator(
         return entries.toList()
     }
 
+    /**
+     * Stages APK-packaged Android Bionic `.so` libraries (such as `libjnidispatch.so`) into
+     * `filesDir/saltos_natives/<abi>` so the in-process HotSpot JVM can `dlopen` them even when
+     * `useLegacyPackaging = false` keeps native libraries uncompressed inside the APK.
+     */
+    private fun stageBundledApkNatives(): File {
+        val abi = runtimeManager.primaryAbi()
+        val outDir = File(context.filesDir, "saltos_natives/$abi").apply { mkdirs() }
+        val apkPaths = buildList {
+            context.applicationInfo?.sourceDir?.let(::add)
+            context.applicationInfo?.splitSourceDirs?.forEach(::add)
+        }
+        val prefix = "lib/$abi/"
+        for (apkPath in apkPaths) {
+            runCatching {
+                ZipFile(apkPath).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory || !entry.name.startsWith(prefix)) continue
+                        val fileName = entry.name.removePrefix(prefix)
+                        if (fileName.contains('/') || !fileName.endsWith(".so")) continue
+                        if (fileName == "libsaltos_core.so") continue
+                        val dest = File(outDir, fileName)
+                        if (!dest.isFile || dest.length() != entry.size) {
+                            zip.getInputStream(entry).use { input ->
+                                dest.outputStream().use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                            dest.setReadable(true, false)
+                        }
+                    }
+                }
+            }
+        }
+        return outDir
+    }
+
     private fun collectLibrarySearchPaths(
+        stagedApkNativesDir: File,
         runtimeRoot: File,
         libJvmFile: File,
         layout: InstanceDirectoryLayout,
         pluginSoFile: File
     ): List<String> {
         val candidates = listOfNotNull(
+            stagedApkNativesDir,
             context.applicationInfo?.nativeLibraryDir?.let(::File),
             libJvmFile.parentFile,
             libJvmFile.parentFile?.parentFile,
@@ -427,9 +472,16 @@ class GameLaunchCoordinator(
         // Core Android/SaltOS runtime properties
         val runtimeRoot = File(runtime.installDirPath).canonicalPath
         val nativeSearchPaths = libraryPaths.joinToString(File.pathSeparator)
+        val jvmTmpDir = File(context.cacheDir, "jvm_tmp").apply { mkdirs() }.canonicalPath
         args += "-Djava.home=$runtimeRoot"
+        args += "-Djava.io.tmpdir=$jvmTmpDir"
         args += "-Djava.library.path=$nativeSearchPaths"
         args += "-Dorg.lwjgl.librarypath=$nativeSearchPaths"
+        args += "-Djna.tmpdir=$jvmTmpDir"
+        args += "-Djna.boot.library.path=$nativeSearchPaths"
+        args += "-Djna.nosys=false"
+        args += "-Djna.nounpack=true"
+        args += "--enable-native-access=ALL-UNNAMED"
         args += "-Duser.dir=${placeholders["game_directory"]}"
         args += "-Dsaltos.instance.id=${config.id}"
         args += "-Dsaltos.renderer.plugin=${plugin.id}"

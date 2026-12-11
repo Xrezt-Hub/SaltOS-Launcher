@@ -125,6 +125,9 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.27.1")
     implementation("org.tukaani:xz:1.10")
 
+    // Official Android Bionic 16 KB-aligned libjnidispatch.so for MC 26.x NativeLibrariesBootstrap (Apache-2.0)
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
+
     // Debug & Testing (Apache-2.0 / MIT / EPL-1.0 test-only)
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
