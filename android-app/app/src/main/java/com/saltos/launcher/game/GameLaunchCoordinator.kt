@@ -477,7 +477,7 @@ class GameLaunchCoordinator(
 
     companion object {
         private const val LAUNCHER_NAME = "SaltOS Launcher"
-        private val PLACEHOLDER_REGEX = Regex("\\$\\{([a-zA-Z0-9_]+)}")
+        private val PLACEHOLDER_REGEX = Regex("\\$\\{([a-zA-Z0-9_]+)\\}")
     }
 }
 
