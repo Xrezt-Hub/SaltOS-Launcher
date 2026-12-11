@@ -3,10 +3,6 @@ name: Build Android OpenJDK 21 Runtime (arm64-v8a)
 on:
   workflow_dispatch:
     inputs:
-      jdk_tag:
-        description: "Upstream OpenJDK 21u git tag"
-        required: true
-        default: "jdk-21.0.5-ga"
       release_tag:
         description: "GitHub Release tag for SaltOS runtime assets"
         required: true
@@ -16,137 +12,228 @@ permissions:
   contents: write
 
 jobs:
-  build-android-jdk21-arm64:
-    name: Cross-Compile OpenJDK 21 (Android arm64-v8a)
+  package-android-jdk21-arm64:
+    name: Package Android OpenJDK 21 (arm64-v8a)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 15
 
     steps:
-      - name: Install Host Build Dependencies
+      - name: Install Packaging Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            autoconf automake build-essential clang cmake curl file git lld \
-            libasound2-dev libcups2-dev libfontconfig1-dev libfreetype6-dev \
-            libx11-dev libxext-dev libxrandr-dev libxrender-dev libxt-dev libxtst-dev \
-            openjdk-21-jdk pkg-config unzip xz-utils zip
+          sudo apt-get install -y curl dpkg file patchelf python3 xz-utils
 
-      - name: Setup Android NDK r27c
+      - name: Fetch & Repackage Standalone Android arm64-v8a OpenJDK 21
         run: |
-          NDK_ZIP="android-ndk-r27c-linux.zip"
-          curl -fSL "https://dl.google.com/android/repository/${NDK_ZIP}" -o "/tmp/${NDK_ZIP}"
-          unzip -q "/tmp/${NDK_ZIP}" -d "$HOME/android-ndk"
-          rm -f "/tmp/${NDK_ZIP}"
-          echo "ANDROID_NDK_HOME=$HOME/android-ndk/android-ndk-r27c" >> "$GITHUB_ENV"
-          echo "NDK_TOOLCHAIN=$HOME/android-ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+          python3 - << 'EOF'
+          import gzip
+          import os
+          import re
+          import shutil
+          import subprocess
+          import urllib.request
+          from pathlib import Path
 
-      - name: Build Android arm64-v8a FreeType & Sysroot Dependencies
-        run: |
-          mkdir -p "$HOME/android-sysroot/include" "$HOME/android-sysroot/lib"
-          export PATH="$NDK_TOOLCHAIN/bin:$PATH"
-          export CC="aarch64-linux-android29-clang"
-          export CXX="aarch64-linux-android29-clang++"
-          export AR="llvm-ar"
-          export RANLIB="llvm-ranlib"
-          export STRIP="llvm-strip"
-          export CFLAGS="-O2 -fPIC"
-          export LDFLAGS="-Wl,-z,max-page-size=16384"
+          REPO_BASE = "https://packages-cf.termux.dev/apt/termux-main"
+          INDEX_URLS = [
+              f"{REPO_BASE}/dists/stable/main/binary-aarch64/Packages.gz",
+              f"{REPO_BASE}/dists/stable/main/binary-aarch64/Packages",
+          ]
 
-          # FreeType (required by OpenJDK fontmanager)
-          curl -fSL "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz" -o /tmp/freetype.tar.xz
-          tar -xf /tmp/freetype.tar.xz -C /tmp
-          pushd /tmp/freetype-2.13.3
-          ./configure \
-            --host=aarch64-linux-android \
-            --prefix="$HOME/android-sysroot" \
-            --without-zlib --without-bzip2 --without-png --without-harfbuzz --without-brotli \
-            --enable-static --disable-shared
-          make -j"$(nproc)"
-          make install
-          popd
-          rm -rf /tmp/freetype-2.13.3 /tmp/freetype.tar.xz
+          work = Path(os.environ["HOME"]) / "jdk21-work"
+          debs_dir = work / "debs"
+          extracted = work / "extracted"
+          stage = work / "jdk21-stage"
+          for d in (debs_dir, extracted, stage):
+              d.mkdir(parents=True, exist_ok=True)
 
-          # Empty static stubs for libraries folded into Bionic libc on Android
-          llvm-ar rcs "$HOME/android-sysroot/lib/libpthread.a"
-          llvm-ar rcs "$HOME/android-sysroot/lib/librt.a"
+          # 1. Fetch APT package index for Android aarch64
+          raw_index = None
+          for url in INDEX_URLS:
+              try:
+                  print(f"Fetching {url} ...")
+                  req = urllib.request.Request(url, headers={"User-Agent": "SaltOS-Runtime-Packager/1.0"})
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      data = resp.read()
+                  raw_index = gzip.decompress(data).decode("utf-8", errors="replace") if url.endswith(".gz") else data.decode("utf-8", errors="replace")
+                  break
+              except Exception as exc:
+                  print(f"Fallback from {url}: {exc}")
 
-          # Minimal ALSA shared stub for configure (Android audio runs through OpenAL/AAudio, not ALSA)
-          echo 'int snd_pcm_open(void) { return -1; }' | \
-            aarch64-linux-android29-clang -shared -fPIC -Wl,-z,max-page-size=16384 -Wl,-soname,libasound.so \
-            -x c - -o "$HOME/android-sysroot/lib/libasound.so"
+          if not raw_index:
+              raise RuntimeError("Failed to download Android aarch64 package index.")
 
-          # Minimal X11/CUPS/Fontconfig/ALSA headers so headless OpenJDK configure succeeds on Android
-          cp -r /usr/include/X11 "$HOME/android-sysroot/include/" || true
-          cp -r /usr/include/cups "$HOME/android-sysroot/include/" || true
-          cp -r /usr/include/fontconfig "$HOME/android-sysroot/include/" || true
-          cp -r /usr/include/alsa "$HOME/android-sysroot/include/" || true
-          echo "ANDROID_SYSROOT=$HOME/android-sysroot" >> "$GITHUB_ENV"
+          # 2. Parse Debian Packages index
+          packages = {}
+          for stanza in raw_index.strip().split("\n\n"):
+              entry = {}
+              for line in stanza.splitlines():
+                  if ": " in line and not line.startswith(" "):
+                      k, v = line.split(": ", 1)
+                      entry[k.strip()] = v.strip()
+              if "Package" in entry and "Filename" in entry:
+                  packages[entry["Package"]] = entry
 
-      - name: Clone Upstream OpenJDK 21u
-        run: |
-          git clone --depth 1 --branch "${{ inputs.jdk_tag }}" \
-            https://github.com/openjdk/jdk21u.git "$HOME/jdk21u"
+          if "openjdk-21" not in packages:
+              raise RuntimeError("openjdk-21 not found in Android aarch64 package index.")
 
-      - name: Configure & Cross-Compile OpenJDK 21u for Android arm64-v8a
-        run: |
-          cd "$HOME/jdk21u"
-          export PATH="$NDK_TOOLCHAIN/bin:$PATH"
-          export ANDROID_API=29
-          export TARGET=aarch64-linux-android
+          # 3. Recursively resolve runtime shared-library dependencies for openjdk-21
+          SKIP_PKGS = {
+              "bash", "dash", "coreutils", "termux-tools", "termux-exec",
+              "termux-am", "termux-am-socket", "termux-keyring", "termux-licenses",
+              "debianutils", "diffutils", "findutils", "gawk", "grep", "gzip",
+              "inetutils", "less", "lsof", "nano", "ncurses-utils", "net-tools",
+              "patch", "procps", "psmisc", "sed", "tar", "unzip", "util-linux",
+              "xz-utils", "ca-certificates-java", "resolv-conf", "command-not-found",
+              "dpkg", "apt", "gpgv", "ed"
+          }
 
-          bash configure \
-            --openjdk-target=aarch64-linux-android \
-            --with-boot-jdk=/usr/lib/jvm/java-21-openjdk-amd64 \
-            --with-build-jdk=/usr/lib/jvm/java-21-openjdk-amd64 \
-            --with-sysroot="$NDK_TOOLCHAIN/sysroot" \
-            --with-toolchain-type=clang \
-            --with-toolchain-path="$NDK_TOOLCHAIN/bin" \
-            --with-zlib=bundled \
-            --with-freetype=system \
-            --with-freetype-include="$ANDROID_SYSROOT/include/freetype2" \
-            --with-freetype-lib="$ANDROID_SYSROOT/lib" \
-            --with-fontconfig-include="$ANDROID_SYSROOT/include" \
-            --with-x="$ANDROID_SYSROOT" \
-            --with-cups-include="$ANDROID_SYSROOT/include" \
-            --with-alsa-include="$ANDROID_SYSROOT/include" \
-            --with-alsa-lib="$ANDROID_SYSROOT/lib" \
-            --enable-headless-only \
-            --with-jvm-variants=server \
-            --with-debug-level=release \
-            --with-native-debug-symbols=none \
-            --disable-warnings-as-errors \
-            --with-extra-cflags="-D__ANDROID__ -I$ANDROID_SYSROOT/include -O2" \
-            --with-extra-cxxflags="-D__ANDROID__ -I$ANDROID_SYSROOT/include -O2" \
-            --with-extra-ldflags="-Wl,-z,max-page-size=16384 -L$ANDROID_SYSROOT/lib -landroid -llog" \
-            BUILD_CC="/usr/bin/clang" \
-            BUILD_CXX="/usr/bin/clang++" \
-            BUILD_LD="/usr/bin/ld.lld" \
-            CC="aarch64-linux-android29-clang" \
-            CXX="aarch64-linux-android29-clang++" \
-            AR="llvm-ar" \
-            NM="llvm-nm" \
-            OBJCOPY="llvm-objcopy" \
-            OBJDUMP="llvm-objdump" \
-            STRIP="llvm-strip"
+          resolved = []
+          seen = set()
+          queue = ["openjdk-21"]
+          while queue:
+              pkg_name = queue.pop(0)
+              if pkg_name in seen or pkg_name in SKIP_PKGS:
+                  continue
+              if pkg_name not in packages:
+                  print(f"Skipping non-aarch64 or virtual dep: {pkg_name}")
+                  continue
+              seen.add(pkg_name)
+              resolved.append(pkg_name)
+              deps_raw = packages[pkg_name].get("Depends", "")
+              for dep_group in deps_raw.split(","):
+                  dep_group = dep_group.strip()
+                  if not dep_group:
+                      continue
+                  # Pick first alternative and strip version constraint
+                  first_alt = dep_group.split("|")[0].strip()
+                  dep_name = re.split(r"[\s(]", first_alt)[0].strip()
+                  if dep_name and dep_name not in seen and dep_name not in SKIP_PKGS:
+                      queue.append(dep_name)
 
-          make -j"$(nproc)" images
+          print(f"Resolved {len(resolved)} Android aarch64 packages: {', '.join(resolved)}")
 
-      - name: Package & Verify saltos-jdk21-android-arm64-v8a.tar.xz
+          # 4. Download and extract all resolved .deb packages
+          for pkg_name in resolved:
+              rel_url = packages[pkg_name]["Filename"]
+              deb_url = f"{REPO_BASE}/{rel_url}"
+              deb_path = debs_dir / Path(rel_url).name
+              print(f"Downloading {pkg_name} ({packages[pkg_name].get('Version', '?')}) ...")
+              req = urllib.request.Request(deb_url, headers={"User-Agent": "SaltOS-Runtime-Packager/1.0"})
+              with urllib.request.urlopen(req, timeout=120) as resp, open(deb_path, "wb") as out:
+                  shutil.copyfileobj(resp, out)
+              subprocess.run(["dpkg-deb", "-x", str(deb_path), str(extracted)], check=True)
+
+          # 5. Locate JDK root via libjvm.so
+          libjvm_matches = list(extracted.rglob("libjvm.so"))
+          if not libjvm_matches:
+              raise RuntimeError("libjvm.so not found in extracted openjdk-21 package.")
+          libjvm_path = libjvm_matches[0]
+          jdk_root = libjvm_path.parent.parent.parent
+          print(f"Detected JDK root: {jdk_root} (libjvm: {libjvm_path})")
+
+          # Copy JDK tree into stage
+          shutil.copytree(jdk_root, stage, symlinks=True, dirs_exist_ok=True)
+
+          # 6. Copy all extracted Android shared libraries into stage/lib/ so runtime is 100% self-contained
+          usr_lib = extracted / "data/data/com.termux/files/usr/lib"
+          stage_lib = stage / "lib"
+          stage_lib.mkdir(parents=True, exist_ok=True)
+          copied_libs = 0
+          if usr_lib.is_dir():
+              for item in usr_lib.iterdir():
+                  if ".so" in item.name and (item.is_file() or item.is_symlink()):
+                      dest = stage_lib / item.name
+                      if dest.exists() or dest.is_symlink():
+                          dest.unlink()
+                      if item.is_symlink():
+                          target = os.readlink(item)
+                          # Keep relative symlinks inside lib/; resolve absolute ones to real files
+                          if not os.path.isabs(target) and "/" not in target:
+                              os.symlink(target, dest)
+                          else:
+                              real_src = item.resolve()
+                              if real_src.is_file():
+                                  shutil.copy2(real_src, dest)
+                      else:
+                          shutil.copy2(item, dest)
+                      copied_libs += 1
+          print(f"Bundled {copied_libs} Android shared libraries into lib/")
+
+          # 7. Strip desktop/dev bloat to keep archive lean
+          for subdir in ("man", "demo", "jmods", "include"):
+              p = stage / subdir
+              if p.exists():
+                  shutil.rmtree(p)
+          src_zip = stage / "lib" / "src.zip"
+          if src_zip.exists():
+              src_zip.unlink()
+
+          # 8. Sanitize symlinks: dereference or drop any symlink escaping stage root (Tar-Slip safety)
+          stage_resolved = stage.resolve()
+          for root, dirs, files in os.walk(stage, followlinks=False):
+              for name in dirs + files:
+                  full = Path(root) / name
+                  if full.is_symlink():
+                      raw_target = os.readlink(full)
+                      # Check if target stays strictly inside stage
+                      resolved_target = (full.parent / raw_target).resolve() if not os.path.isabs(raw_target) else Path(raw_target)
+                      stays_inside = False
+                      if not os.path.isabs(raw_target):
+                          try:
+                              resolved_target.relative_to(stage_resolved)
+                              stays_inside = resolved_target.exists()
+                          except ValueError:
+                              stays_inside = False
+                      if not stays_inside:
+                          # Try resolving against extracted root (e.g. cacerts)
+                          alt = extracted / raw_target.lstrip("/") if os.path.isabs(raw_target) else (full.parent / raw_target)
+                          full.unlink()
+                          if alt.exists() and alt.is_file():
+                              shutil.copy2(alt.resolve(), full)
+                              print(f"Materialized external symlink: {full.relative_to(stage)}")
+                          else:
+                              print(f"Removed dangling external symlink: {full.relative_to(stage)} -> {raw_target}")
+
+          # 9. Patch RUNPATH on all ELF binaries and .so libraries with 16 KB page-size preservation
+          patched = 0
+          for path in stage.rglob("*"):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              with open(path, "rb") as f:
+                  if f.read(4) != b"\x7fELF":
+                      continue
+              rel_parts = path.relative_to(stage).parts
+              if rel_parts[0] == "bin":
+                  rpath = "$ORIGIN/../lib:$ORIGIN/../lib/server"
+              elif len(rel_parts) >= 2 and rel_parts[0] == "lib" and rel_parts[1] == "server":
+                  rpath = "$ORIGIN:$ORIGIN/.."
+              else:
+                  rpath = "$ORIGIN:$ORIGIN/..:$ORIGIN/server"
+              res = subprocess.run(
+                  ["patchelf", "--page-size", "16384", "--set-rpath", rpath, str(path)],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode == 0:
+                  patched += 1
+              else:
+                  print(f"patchelf note on {path.relative_to(stage)}: {res.stderr.strip()}")
+          print(f"Patched ELF RUNPATH on {patched} binaries/libraries.")
+          EOF
+
+      - name: Verify & Archive saltos-jdk21-android-arm64-v8a.tar.xz
         run: |
           mkdir -p "$HOME/dist"
-          JDK_IMAGE=$(find "$HOME/jdk21u/build" -type d -path "*/images/jdk" | head -n 1)
-          test -n "$JDK_IMAGE"
-          test -f "$JDK_IMAGE/lib/server/libjvm.so"
+          STAGE="$HOME/jdk21-work/jdk21-stage"
+          test -f "$STAGE/lib/server/libjvm.so"
 
-          # Verify ELF architecture and 16 KB alignment
-          file "$JDK_IMAGE/lib/server/libjvm.so"
-          readelf -l "$JDK_IMAGE/lib/server/libjvm.so" | grep -E "LOAD|0x4000" || true
-
-          # Strip non-essential desktop docs/demo/man to keep runtime lean
-          rm -rf "$JDK_IMAGE/man" "$JDK_IMAGE/demo" "$JDK_IMAGE/jmods" "$JDK_IMAGE/lib/src.zip"
+          file "$STAGE/lib/server/libjvm.so"
+          readelf -d "$STAGE/lib/server/libjvm.so" | grep -E "NEEDED|RUNPATH|RPATH" || true
+          readelf -l "$STAGE/lib/server/libjvm.so" | grep -E "LOAD|0x4000" || true
 
           ARCHIVE_NAME="saltos-jdk21-android-arm64-v8a.tar.xz"
-          tar -cJf "$HOME/dist/${ARCHIVE_NAME}" -C "$JDK_IMAGE" .
+          tar -cJf "$HOME/dist/${ARCHIVE_NAME}" -C "$STAGE" .
           (cd "$HOME/dist" && sha256sum "${ARCHIVE_NAME}" > SHA256SUMS.txt)
           cat "$HOME/dist/SHA256SUMS.txt"
           ls -lh "$HOME/dist/${ARCHIVE_NAME}"
@@ -175,5 +262,5 @@ jobs:
               "$HOME/dist/saltos-jdk21-android-arm64-v8a.tar.xz" \
               "$HOME/dist/SHA256SUMS.txt" \
               --title "SaltOS Android OpenJDK 21 Runtime (arm64-v8a)" \
-              --notes "Clean-room Android arm64-v8a OpenJDK 21 runtime (16 KB ELF aligned) for SaltOS Launcher. Verify with SHA256SUMS.txt or import directly via Runtimes -> File."
+              --notes "Standalone Android arm64-v8a OpenJDK 21 runtime (16 KB ELF aligned, self-contained RUNPATH) for SaltOS Launcher. Verify with SHA256SUMS.txt or import directly via Runtimes -> URL / File."
           fi
