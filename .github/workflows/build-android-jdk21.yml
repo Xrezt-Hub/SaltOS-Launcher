@@ -70,9 +70,15 @@ jobs:
           llvm-ar rcs "$HOME/android-sysroot/lib/libpthread.a"
           llvm-ar rcs "$HOME/android-sysroot/lib/librt.a"
 
-          # Minimal X11/CUPS/ALSA headers so headless OpenJDK configure succeeds on Android
+          # Minimal ALSA shared stub for configure (Android audio runs through OpenAL/AAudio, not ALSA)
+          echo 'int snd_pcm_open(void) { return -1; }' | \
+            aarch64-linux-android29-clang -shared -fPIC -Wl,-z,max-page-size=16384 -Wl,-soname,libasound.so \
+            -x c - -o "$HOME/android-sysroot/lib/libasound.so"
+
+          # Minimal X11/CUPS/Fontconfig/ALSA headers so headless OpenJDK configure succeeds on Android
           cp -r /usr/include/X11 "$HOME/android-sysroot/include/" || true
           cp -r /usr/include/cups "$HOME/android-sysroot/include/" || true
+          cp -r /usr/include/fontconfig "$HOME/android-sysroot/include/" || true
           cp -r /usr/include/alsa "$HOME/android-sysroot/include/" || true
           echo "ANDROID_SYSROOT=$HOME/android-sysroot" >> "$GITHUB_ENV"
 
@@ -99,9 +105,11 @@ jobs:
             --with-freetype=system \
             --with-freetype-include="$ANDROID_SYSROOT/include/freetype2" \
             --with-freetype-lib="$ANDROID_SYSROOT/lib" \
+            --with-fontconfig-include="$ANDROID_SYSROOT/include" \
             --with-x="$ANDROID_SYSROOT" \
             --with-cups-include="$ANDROID_SYSROOT/include" \
             --with-alsa-include="$ANDROID_SYSROOT/include" \
+            --with-alsa-lib="$ANDROID_SYSROOT/lib" \
             --enable-headless-only \
             --with-jvm-variants=server \
             --with-debug-level=release \
