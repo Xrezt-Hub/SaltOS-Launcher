@@ -119,6 +119,28 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-reference-renderer-plugin:
+    name: Build Reference GLES Renderer Plugin (16 KB ELF Verified)
+    needs: [license-firewall]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & verify saltos-gles-plugin-bundle.zip
+        run: |
+          set -euo pipefail
+          chmod +x renderer-sdk/reference-gles-plugin/build_bundle.sh
+          ./renderer-sdk/reference-gles-plugin/build_bundle.sh
+
+      - name: Upload Reference GLES Plugin Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: saltos-gles-plugin-bundle
+          path: renderer-sdk/reference-gles-plugin/dist/saltos-gles-plugin-bundle.zip
+          if-no-files-found: error
+          retention-days: 14
+
   build-android-apk:
     name: Test & Assemble Android Debug APK
     needs: [license-firewall, build-rust-android]
