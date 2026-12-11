@@ -10,7 +10,14 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -93,7 +100,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -169,8 +181,15 @@ fun SaltLauncherApp(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route ?: SaltDestination.PLAY.route
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SaltPalette.Obsidian)
+    ) {
+        ArchCodeRainBackground(modifier = Modifier.fillMaxSize())
+
+        Scaffold(
+            containerColor = Color.Transparent,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
@@ -244,23 +263,28 @@ fun SaltLauncherApp(
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
+                    containerColor = Color(0xCC05070A)
                 )
             )
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = SaltPalette.DeepSlate,
-                tonalElevation = 0.dp
+            Surface(
+                color = Color(0xE60B0E14),
+                border = BorderStroke(1.dp, SaltPalette.CardBorder)
             ) {
-                SaltDestination.entries.forEach { destination ->
-                    val selected = currentRoute == destination.route
-                    NavigationBarItem(
-                        selected = selected,
-                        onClick = { navigateTo(destination) },
-                        icon = { Icon(destination.icon, contentDescription = destination.label) },
-                        label = { Text(destination.label) }
-                    )
+                NavigationBar(
+                    containerColor = Color.Transparent,
+                    tonalElevation = 0.dp
+                ) {
+                    SaltDestination.entries.forEach { destination ->
+                        val selected = currentRoute == destination.route
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { navigateTo(destination) },
+                            icon = { Icon(destination.icon, contentDescription = destination.label) },
+                            label = { Text(destination.label) }
+                        )
+                    }
                 }
             }
         }
@@ -348,6 +372,7 @@ fun SaltLauncherApp(
             }
         }
     }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -402,7 +427,7 @@ private fun PlayInstancesScreen(
                     ?: uiState.activePlugin
 
                 Card(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(8.dp),
                     colors = CardDefaults.cardColors(containerColor = SaltPalette.ElevatedSlate),
                     border = BorderStroke(1.dp, SaltPalette.CardBorder)
                 ) {
@@ -453,10 +478,11 @@ private fun PlayInstancesScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(50.dp),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, SaltPalette.CardBorder),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = SaltPalette.SaltCyan,
-                                contentColor = Color(0xFF04131E)
+                                containerColor = SaltPalette.ActionWhite,
+                                contentColor = SaltPalette.ActionBlack
                             )
                         ) {
                             if (uiState.launchState.isBusy) {
@@ -477,7 +503,7 @@ private fun PlayInstancesScreen(
                 }
             } else {
                 Card(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(8.dp),
                     colors = CardDefaults.cardColors(containerColor = SaltPalette.ElevatedSlate),
                     border = BorderStroke(1.dp, SaltPalette.CardBorder)
                 ) {
@@ -503,10 +529,11 @@ private fun PlayInstancesScreen(
                         Button(
                             onClick = { showNewInstanceDialog = true },
                             modifier = Modifier.fillMaxWidth().height(48.dp),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, SaltPalette.CardBorder),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = SaltPalette.SaltCyan,
-                                contentColor = Color(0xFF04131E)
+                                containerColor = SaltPalette.ActionWhite,
+                                contentColor = SaltPalette.ActionBlack
                             )
                         ) {
                             Icon(Icons.Outlined.Add, contentDescription = null)
@@ -532,8 +559,10 @@ private fun PlayInstancesScreen(
                     color = SaltPalette.TextSecondary
                 )
                 OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                     onClick = { showNewInstanceDialog = true },
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(6.dp)
                 ) {
                     Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -546,7 +575,7 @@ private fun PlayInstancesScreen(
             val isSelected = instance.id == uiState.selectedInstanceId
             Card(
                 onClick = { onSelectInstance(instance.id) },
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(8.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = if (isSelected) SaltPalette.ElevatedSlate else SaltPalette.DeepSlate
                 ),
@@ -669,7 +698,7 @@ private fun LaunchErrorCard(
     onDismiss: () -> Unit
 ) {
     Card(
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(8.dp),
         colors = CardDefaults.cardColors(containerColor = SaltPalette.SaltCoral.copy(alpha = 0.12f)),
         border = BorderStroke(1.dp, SaltPalette.SaltCoral.copy(alpha = 0.55f))
     ) {
@@ -720,6 +749,8 @@ private fun LaunchErrorCard(
                     ErrorActionHint.NONE -> ""
                 }
                 OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                     onClick = { onAction(banner.actionHint) },
                     shape = RoundedCornerShape(10.dp)
                 ) {
@@ -736,7 +767,7 @@ private fun LaunchProgressPanel(
     onCancel: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(6.dp),
         color = SaltPalette.DeepSlate,
         border = BorderStroke(1.dp, SaltPalette.CardBorder)
     ) {
@@ -1069,7 +1100,7 @@ private fun ModloadersAndModsScreen(
                         color = SaltPalette.TextSecondary
                     )
                     Spacer(modifier = Modifier.height(14.dp))
-                    Button(onClick = onGoToPlay, shape = RoundedCornerShape(12.dp)) {
+                    Button(onClick = onGoToPlay, shape = RoundedCornerShape(6.dp)) {
                         Text("Go to Instances")
                     }
                 }
@@ -1084,7 +1115,7 @@ private fun ModloadersAndModsScreen(
     ) {
         item {
             Card(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(8.dp),
                 colors = CardDefaults.cardColors(containerColor = SaltPalette.ElevatedSlate),
                 border = BorderStroke(1.dp, SaltPalette.CardBorder)
             ) {
@@ -1189,8 +1220,10 @@ private fun ModloadersAndModsScreen(
                         Icon(Icons.Outlined.Refresh, contentDescription = "Refresh mods")
                     }
                     OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                         onClick = onRequestImportMod,
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(6.dp)
                     ) {
                         Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -1203,7 +1236,7 @@ private fun ModloadersAndModsScreen(
         if (mods.isEmpty()) {
             item {
                 Card(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(8.dp),
                     colors = CardDefaults.cardColors(containerColor = SaltPalette.DeepSlate),
                     border = BorderStroke(1.dp, SaltPalette.CardBorder)
                 ) {
@@ -1221,7 +1254,7 @@ private fun ModloadersAndModsScreen(
         } else {
             items(mods, key = { it.fileName }) { mod ->
                 Card(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(6.dp),
                     colors = CardDefaults.cardColors(containerColor = SaltPalette.DeepSlate),
                     border = BorderStroke(
                         1.dp,
@@ -1323,8 +1356,10 @@ private fun RuntimesAndPluginsScreen(
                         Icon(Icons.Outlined.Refresh, contentDescription = "Refresh")
                     }
                     OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                         onClick = { showInstallRuntimeDialog = true },
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(6.dp)
                     ) {
                         Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -1347,7 +1382,7 @@ private fun RuntimesAndPluginsScreen(
         if (installedRuntimes.isEmpty()) {
             item {
                 Card(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(8.dp),
                     colors = CardDefaults.cardColors(containerColor = SaltPalette.DeepSlate),
                     border = BorderStroke(1.dp, SaltPalette.CardBorder)
                 ) {
@@ -1367,7 +1402,7 @@ private fun RuntimesAndPluginsScreen(
             items(installedRuntimes, key = { it.id }) { rt ->
                 val isAssigned = selectedInstance?.selectedRuntimeId == rt.id
                 Card(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(6.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = if (isAssigned) SaltPalette.ElevatedSlate else SaltPalette.DeepSlate
                     ),
@@ -1444,8 +1479,10 @@ private fun RuntimesAndPluginsScreen(
                     )
                 }
                 OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                     onClick = onImportPlugin,
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(6.dp)
                 ) {
                     Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -1457,7 +1494,7 @@ private fun RuntimesAndPluginsScreen(
         if (discoveredPlugins.isEmpty()) {
             item {
                 Card(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(8.dp),
                     colors = CardDefaults.cardColors(containerColor = SaltPalette.DeepSlate),
                     border = BorderStroke(1.dp, SaltPalette.CardBorder)
                 ) {
@@ -1478,7 +1515,7 @@ private fun RuntimesAndPluginsScreen(
                 val isActive = plugin.id == activePluginId
                 val isValid = plugin.validationStatus == PluginValidationStatus.VALID
                 Card(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(6.dp),
                     colors = CardDefaults.cardColors(
                         containerColor = if (isActive) SaltPalette.ElevatedSlate else SaltPalette.DeepSlate
                     ),
@@ -1573,7 +1610,7 @@ private fun RuntimeInstallProgressCard(
         else -> SaltPalette.SaltCyan
     }
     Card(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(6.dp),
         colors = CardDefaults.cardColors(containerColor = SaltPalette.ElevatedSlate),
         border = BorderStroke(1.dp, borderColor.copy(alpha = 0.6f))
     ) {
@@ -1785,10 +1822,11 @@ private fun AccountAndSettingsScreen(
                             Button(
                                 onClick = onStartSignIn,
                                 modifier = Modifier.fillMaxWidth().height(46.dp),
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, SaltPalette.CardBorder),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = SaltPalette.SaltCyan,
-                                    contentColor = Color(0xFF04131E)
+                                    containerColor = SaltPalette.ActionWhite,
+                                    contentColor = SaltPalette.ActionBlack
                                 )
                             ) {
                                 Icon(Icons.Outlined.Login, contentDescription = null)
@@ -1820,7 +1858,7 @@ private fun AccountAndSettingsScreen(
                                 color = SaltPalette.SaltCyan
                             )
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(6.dp),
                                 color = SaltPalette.Obsidian,
                                 border = BorderStroke(1.dp, SaltPalette.SaltCyan.copy(alpha = 0.6f))
                             ) {
@@ -1869,15 +1907,17 @@ private fun AccountAndSettingsScreen(
                                         }
                                     },
                                     modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp)
+                                    shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Open Browser")
                                 }
                                 OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                                     onClick = onCancelSignIn,
-                                    shape = RoundedCornerShape(12.dp)
+                                    shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Text("Cancel")
                                 }
@@ -1912,9 +1952,11 @@ private fun AccountAndSettingsScreen(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                                     onClick = onRefreshSession,
                                     enabled = !auth.isRefreshing,
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = RoundedCornerShape(6.dp),
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1922,8 +1964,10 @@ private fun AccountAndSettingsScreen(
                                     Text(if (auth.isRefreshing) "Refreshing..." else "Refresh Token")
                                 }
                                 OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                                     onClick = onSignOut,
-                                    shape = RoundedCornerShape(12.dp)
+                                    shape = RoundedCornerShape(6.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Outlined.Logout,
@@ -1961,6 +2005,8 @@ private fun AccountAndSettingsScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedButton(
+        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
+        border = BorderStroke(1.dp, SaltPalette.CardBorder),
                             onClick = {
                                 onUpdateClientId(clientIdDraft)
                                 showClientIdEditor = false
@@ -1980,7 +2026,7 @@ private fun AccountAndSettingsScreen(
 
         item {
             Card(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(8.dp),
                 colors = CardDefaults.cardColors(containerColor = SaltPalette.DeepSlate),
                 border = BorderStroke(1.dp, SaltPalette.CardBorder)
             ) {
@@ -2061,7 +2107,7 @@ private fun AccountAndSettingsScreen(
 
         item {
             Card(
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(8.dp),
                 colors = CardDefaults.cardColors(containerColor = SaltPalette.DeepSlate),
                 border = BorderStroke(1.dp, SaltPalette.CardBorder)
             ) {
@@ -2137,5 +2183,82 @@ private fun formatBytes(bytes: Long): String {
         bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
         bytes >= 1024L -> "%.1f KB".format(bytes / 1024.0)
         else -> "$bytes B"
+    }
+}
+
+
+@Composable
+private fun ArchCodeRainBackground(modifier: Modifier = Modifier) {
+    val textMeasurer = rememberTextMeasurer()
+    val infiniteTransition = rememberInfiniteTransition(label = "arch_code_rain")
+    val progress by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 14000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "rain_scroll"
+    )
+
+    val codeLines = remember {
+        listOf(
+            "pacman -Syu",
+            "0x4000 ELF",
+            "dlopen(.so)",
+            "libjvm.so",
+            "eglSwapBuf",
+            "aarch64-v8a",
+            "JNI_OnLoad",
+            "0xDEAD_BEEF",
+            "archiso::1",
+            "chmod +x",
+            "sysctl -w",
+            "vulkan_1_3",
+            "gles3_init",
+            "mmap(PROT)",
+            "saltos@arch"
+        )
+    }
+    val tailStyle = remember {
+        TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            color = Color(0xFF4B5563).copy(alpha = 0.28f)
+        )
+    }
+    val headStyle = remember {
+        TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = Color(0xFF9CA3AF).copy(alpha = 0.42f)
+        )
+    }
+
+    Canvas(modifier = modifier) {
+        val colCount = 4
+        val colWidth = size.width / colCount
+        val lineHeightPx = 34f
+        val totalSpan = size.height + lineHeightPx * codeLines.size
+
+        for (col in 0 until colCount) {
+            val speed = 1f + (col % 3) * 0.35f
+            val x = col * colWidth + 14f
+            val baseOffset = ((progress * speed + col * 0.21f) % 1f) * totalSpan
+
+            for (row in codeLines.indices) {
+                val idx = (row + col * 3) % codeLines.size
+                val y = (baseOffset - row * lineHeightPx) % totalSpan - lineHeightPx * 2f
+                if (y < -lineHeightPx || y > size.height) continue
+                val style = if (row == 0) headStyle else tailStyle
+                drawText(
+                    textMeasurer = textMeasurer,
+                    text = codeLines[idx],
+                    topLeft = Offset(x, y),
+                    style = style
+                )
+            }
+        }
     }
 }
