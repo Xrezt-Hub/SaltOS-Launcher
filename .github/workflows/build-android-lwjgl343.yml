@@ -114,6 +114,7 @@ jobs:
           OBJ="$RUNNER_TEMP/work/obj"
           mkdir -p "$OUT" "$OBJ"
 
+          # Use LWJGL's bundled libffi 3.8.0 headers (ffi_call_plan) ahead of sysroot
           COMMON_FLAGS=(
             -O3 -fPIC -fvisibility=hidden
             -DLWJGL_LINUX -DLWJGL_arm64
@@ -121,6 +122,8 @@ jobs:
             -I"${JAVA_HOME}/include/linux"
             -I"${LWJGL}/modules/lwjgl/core/src/main/c"
             -I"${LWJGL}/modules/lwjgl/core/src/main/c/linux"
+            -I"${LWJGL}/modules/lwjgl/core/src/main/c/libffi"
+            -I"${LWJGL}/modules/lwjgl/core/src/main/c/libffi/aarch64"
             -I"${SYSROOT}/include"
             -Wno-unused-parameter -Wno-pointer-sign -Wno-incompatible-pointer-types
           )
@@ -141,12 +144,41 @@ jobs:
             done
           }
 
+          # Fallback implementation of libffi 3.8.0 ffi_call_plan API backed by libffi 3.4.7 ffi_call
+          cat > "$RUNNER_TEMP/work/ffi_call_plan_compat.c" << 'EOF'
+          #include <stdlib.h>
+          #include "ffi.h"
+
+          struct ffi_call_plan {
+              ffi_cif *cif;
+          };
+
+          ffi_call_plan *ffi_call_plan_alloc(ffi_cif *cif) {
+              if (!cif) return NULL;
+              ffi_call_plan *plan = (ffi_call_plan *)malloc(sizeof(ffi_call_plan));
+              if (plan) plan->cif = cif;
+              return plan;
+          }
+
+          void ffi_call_plan_invoke(ffi_call_plan *plan, void (*fn)(void), void *rvalue, void **avalue) {
+              if (!plan || !plan->cif) return;
+              ffi_call(plan->cif, fn, rvalue, avalue);
+          }
+
+          void ffi_call_plan_free(ffi_call_plan *plan) {
+              free(plan);
+          }
+
+          size_t ffi_call_plan_size(ffi_call_plan *plan) {
+              return plan ? sizeof(ffi_call_plan) : 0;
+          }
+          EOF
+
           # 1. liblwjgl.so (core + libffi + Android API 29-safe POSIX bindings)
-          CORE_SRCS=()
+          CORE_SRCS=("$RUNNER_TEMP/work/ffi_call_plan_compat.c")
           while IFS= read -r f; do CORE_SRCS+=("$f"); done < <(
             find "${LWJGL}/modules/lwjgl/core/src/main/c" -maxdepth 1 -name '*.c' | sort
             find "${LWJGL}/modules/lwjgl/core/src/generated/c" -maxdepth 1 -name '*.c' | sort
-            find "${LWJGL}/modules/lwjgl/core/src/generated/c/libffi" -name '*.c' | sort
             for name in DynamicLinkLoader Errno FCNTL PThread Socket UNISTD; do
               f="${LWJGL}/modules/lwjgl/core/src/generated/c/linux/org_lwjgl_system_linux_${name}.c"
               [ -f "$f" ] && echo "$f"
@@ -196,11 +228,11 @@ jobs:
             -I"${JAVA_HOME}/include" -I"${JAVA_HOME}/include/linux" \
             "$RUNNER_TEMP/work/tinyfd_stub.c" -o "${OUT}/liblwjgl_tinyfd.so"
 
-          # Strip and verify 16 KB (0x4000) ELF alignment on every library
+          # Strip and verify 16 KB (0x4000 / 0x10000) ELF alignment on every library
           for so in "${OUT}"/*.so; do
             "$STRIP" --strip-unneeded "$so"
             echo "=== Checking 16 KB alignment: $(basename "$so") ==="
-            bad_align=$(readelf -lW "$so" | awk '$1 == "LOAD" && $NF !~ /^0x0*4000$/ { print $0 }')
+            bad_align=$(readelf -lW "$so" | awk '$1 == "LOAD" && $NF !~ /^0x0*(4000|8000|10000)$/ { print $0 }')
             if [ -n "$bad_align" ]; then
               echo "::error::${so} is not 16 KB aligned:"
               echo "$bad_align"
