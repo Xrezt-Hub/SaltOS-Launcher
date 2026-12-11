@@ -17,7 +17,19 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -129,14 +141,23 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
         val spec = parseLaunchSpec(intent)
         if (spec == null) {
             Log.e(TAG, "Missing or invalid LaunchSpec extra; aborting GameActivity.")
-            finish()
+            showLaunchErrorScreen(
+                stage = "LAUNCH SPEC",
+                errorMessage = "Missing or invalid LaunchSpec intent payload.",
+                spec = null
+            )
             return
         }
         launchSpec = spec
 
-        if (!initializeNativePipeline(spec)) {
-            Log.e(TAG, "Native pipeline initialization failed for instance '${spec.instanceId}'.")
-            finish()
+        val initError = initializeNativePipeline(spec)
+        if (initError != null) {
+            Log.e(TAG, "Native pipeline initialization failed for instance '${spec.instanceId}': $initError")
+            showLaunchErrorScreen(
+                stage = "NATIVE PIPELINE INIT",
+                errorMessage = initError,
+                spec = spec
+            )
             return
         }
 
@@ -484,7 +505,7 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
     // Native Core & JVM Bootstrap
     // -------------------------------------------------------------------------
 
-    private fun initializeNativePipeline(spec: LaunchSpec): Boolean {
+    private fun initializeNativePipeline(spec: LaunchSpec): String? {
         val initResult = NativeBridge.initialize(
             CoreInitConfig(
                 appFilesDir = filesDir.absolutePath,
@@ -495,8 +516,9 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
             )
         )
         if (initResult.isFailure) {
-            Log.e(TAG, "NativeBridge.initialize failed", initResult.exceptionOrNull())
-            return false
+            val err = initResult.exceptionOrNull()
+            Log.e(TAG, "NativeBridge.initialize failed", err)
+            return "NativeBridge.initialize failed: ${err?.message ?: err?.toString() ?: "unknown error"}"
         }
 
         val pluginResult = NativeBridge.attachRendererPlugin(
@@ -504,17 +526,18 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
             expectedAbiVersion = spec.rendererPluginAbiVersion
         )
         if (pluginResult.isFailure) {
+            val err = pluginResult.exceptionOrNull()
             Log.e(
                 TAG,
                 "NativeBridge.attachRendererPlugin failed for ${spec.rendererPluginSoPath}",
-                pluginResult.exceptionOrNull()
+                err
             )
             NativeBridge.shutdown()
-            return false
+            return "Renderer plugin load failed (${spec.rendererPluginSoPath}): ${err?.message ?: err?.toString() ?: "unknown error"}"
         }
 
         coreReady.set(true)
-        return true
+        return null
     }
 
     private fun pushSurfaceState(holder: SurfaceHolder, width: Int, height: Int) {
@@ -556,15 +579,29 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
             result.fold(
                 onSuccess = { status ->
                     Log.i(TAG, "JVM session exited cleanly with status=$status")
+                    if (!shuttingDown.get() && !isFinishing) {
+                        runOnUiThread { finish() }
+                    }
                 },
                 onFailure = { error ->
                     Log.e(TAG, "JVM session terminated with error", error)
+                    if (!shuttingDown.get() && !isFinishing) {
+                        val detail = buildString {
+                            appendLine(error.message ?: error::class.java.simpleName)
+                            error.cause?.let { cause ->
+                                appendLine("Cause: ${cause.message ?: cause::class.java.simpleName}")
+                            }
+                        }.trim()
+                        runOnUiThread {
+                            showLaunchErrorScreen(
+                                stage = "JVM LAUNCH / RUNTIME",
+                                errorMessage = detail,
+                                spec = spec
+                            )
+                        }
+                    }
                 }
             )
-
-            if (!shuttingDown.get() && !isFinishing) {
-                runOnUiThread { finish() }
-            }
         }, JVM_THREAD_NAME).apply {
             priority = Thread.MAX_PRIORITY
             isDaemon = false
@@ -643,6 +680,129 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
 
     private fun eventTimestampNanos(eventTimeMs: Long): Long {
         return if (eventTimeMs > 0L) eventTimeMs * 1_000_000L else System.nanoTime()
+    }
+
+    private fun showLaunchErrorScreen(
+        stage: String,
+        errorMessage: String,
+        spec: LaunchSpec?
+    ) {
+        val diagnosticText = buildString {
+            appendLine("[SaltOS Launch Crash Report]")
+            appendLine("Stage: $stage")
+            if (spec != null) {
+                appendLine("Instance: ${spec.instanceName} (MC ${spec.minecraftVersion})")
+                appendLine("MainClass: ${spec.mainClass}")
+                appendLine("Runtime: ${spec.runtimeId}")
+                appendLine("libjvm.so: ${spec.libJvmPath}")
+                appendLine("Renderer: ${spec.rendererPluginId} (${spec.rendererPluginSoPath})")
+            }
+            appendLine()
+            appendLine("Error:")
+            appendLine(errorMessage)
+        }.trim()
+
+        runCatching {
+            val logDir = File(filesDir, "logs").apply { mkdirs() }
+            File(logDir, "latest-launch-error.txt").writeText(diagnosticText)
+        }
+
+        val density = resources.displayMetrics.density
+        val pad = (16 * density).toInt()
+        val gap = (12 * density).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0A0A0A"))
+            setPadding(pad, pad * 2, pad, pad)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val title = TextView(this).apply {
+            text = "SALTOS // LAUNCH FAILED [$stage]"
+            typeface = Typeface.MONOSPACE
+            textSize = 15f
+            setTextColor(Color.parseColor("#FFFFFF"))
+        }
+
+        val logBox = TextView(this).apply {
+            text = diagnosticText
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setTextColor(Color.parseColor("#D4D4D4"))
+            setTextIsSelectable(true)
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#111111"))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#525252"))
+                cornerRadius = 6 * density
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                topMargin = gap
+                bottomMargin = gap
+            }
+            addView(logBox)
+        }
+
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val copyBtn = Button(this).apply {
+            text = "Copy Error Log"
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.BLACK)
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#737373"))
+                cornerRadius = 6 * density
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = gap / 2
+            }
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("SaltOS Launch Error", diagnosticText))
+                Toast.makeText(this@GameActivity, "Launch error copied", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val closeBtn = Button(this).apply {
+            text = "Return to Launcher"
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.BLACK)
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.parseColor("#737373"))
+                cornerRadius = 6 * density
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = gap / 2
+            }
+            setOnClickListener { finish() }
+        }
+
+        buttonRow.addView(copyBtn)
+        buttonRow.addView(closeBtn)
+
+        root.addView(title)
+        root.addView(scroll)
+        root.addView(buttonRow)
+        setContentView(root)
     }
 
     companion object {

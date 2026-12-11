@@ -192,6 +192,7 @@ class RuntimePackageManager(
         }
     }.flowOn(Dispatchers.IO)
 
+
     /**
      * Imports a user-selected local `.tar.gz` or `.tar.xz` JDK runtime archive,
      * computing its SHA-256 digest locally, extracting atomically with Tar-Slip protection,
@@ -202,13 +203,22 @@ class RuntimePackageManager(
         originalFileName: String
     ): Flow<RuntimeInstallProgress> = flow {
         val lower = originalFileName.lowercase()
+        val header = ByteArray(6)
+        val headerRead = FileInputStream(archiveFile).use { it.read(header) }
         val archiveFormat = when {
+            headerRead >= 6 &&
+                header[0] == 0xFD.toByte() && header[1] == 0x37.toByte() &&
+                header[2] == 0x7A.toByte() && header[3] == 0x58.toByte() &&
+                header[4] == 0x5A.toByte() && header[5] == 0x00.toByte() -> RuntimeArchiveFormat.TAR_XZ
+            headerRead >= 2 &&
+                header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte() -> RuntimeArchiveFormat.TAR_GZ
             lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> RuntimeArchiveFormat.TAR_XZ
             lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> RuntimeArchiveFormat.TAR_GZ
             else -> throw IOException("Unsupported runtime archive '$originalFileName'. Please select a .tar.gz or .tar.xz file.")
         }
 
         val javaVersion = when {
+            lower.contains("25") -> 25
             lower.contains("21") -> 21
             lower.contains("17") -> 17
             lower.contains("11") -> 11

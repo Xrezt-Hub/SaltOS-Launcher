@@ -435,15 +435,41 @@ class GameLaunchCoordinator(
         args += "-Dsaltos.renderer.plugin=${plugin.id}"
         args += "-Dsaltos.lwjgl.bridge=true"
 
-        // Profile-defined JVM arguments with placeholder substitution
+        // Profile-defined JVM arguments with placeholder substitution.
+        // Translate CLI-only flags (-cp / -classpath / -p / --module-path) into
+        // JNI_CreateJavaVM-compatible -D properties since HotSpot's Invocation API
+        // rejects standalone -cp tokens.
         val substitutedProfileArgs = profile.resolvedJvmArgs.map { substitutePlaceholders(it, placeholders) }
-        args += substitutedProfileArgs
+        var hasClassPathProp = false
+        var idx = 0
+        while (idx < substitutedProfileArgs.size) {
+            val token = substitutedProfileArgs[idx]
+            when {
+                (token == "-cp" || token == "-classpath") && idx + 1 < substitutedProfileArgs.size -> {
+                    val cpVal = substitutedProfileArgs[idx + 1]
+                    args += "-Djava.class.path=$cpVal"
+                    hasClassPathProp = true
+                    idx += 2
+                }
+                token.startsWith("-Djava.class.path=") -> {
+                    args += token
+                    hasClassPathProp = true
+                    idx += 1
+                }
+                (token == "-p" || token == "--module-path") && idx + 1 < substitutedProfileArgs.size -> {
+                    args += "-Djdk.module.path=${substitutedProfileArgs[idx + 1]}"
+                    idx += 2
+                }
+                else -> {
+                    args += token
+                    idx += 1
+                }
+            }
+        }
 
-        // Ensure classpath is present even for legacy profiles that omit JVM argument blocks
-        val hasClasspathArg = substitutedProfileArgs.any { it == "-cp" || it == "-classpath" }
-        if (!hasClasspathArg) {
-            args += "-cp"
-            args += classpathString
+        // Ensure -Djava.class.path is always set for JNI_CreateJavaVM
+        if (!hasClassPathProp) {
+            args += "-Djava.class.path=$classpathString"
         }
 
         return args

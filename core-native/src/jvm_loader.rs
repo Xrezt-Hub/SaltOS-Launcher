@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use jni::objects::{JObject, JValue};
+use jni::objects::{JObject, JString, JValue};
 use jni::sys::{jint, JavaVM, JavaVMInitArgs, JavaVMOption, JNIEnv as RawJNIEnv, JNI_OK, JNI_VERSION_1_8};
 use jni::JNIEnv;
 use parking_lot::Mutex;
@@ -416,9 +416,24 @@ fn invoke_main_class(
     );
 
     if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_describe();
-        let _ = env.exception_clear();
-        return Err(JvmLoaderError::UncaughtJavaException(normalized));
+        let detail = if let Ok(throwable) = env.exception_occurred() {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+            let obj = JObject::from(throwable);
+            env.call_method(&obj, "toString", "()Ljava/lang/String;", &[])
+                .ok()
+                .and_then(|v| v.l().ok())
+                .and_then(|s| {
+                    let jstr = JString::from(s);
+                    env.get_string(&jstr).ok().map(|js| js.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| normalized.clone())
+        } else {
+            let _ = env.exception_describe();
+            let _ = env.exception_clear();
+            normalized.clone()
+        };
+        return Err(JvmLoaderError::UncaughtJavaException(detail));
     }
 
     call_res
