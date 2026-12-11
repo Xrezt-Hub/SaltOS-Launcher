@@ -20,6 +20,7 @@ import com.saltos.launcher.runtime.RuntimeInstallProgress
 import com.saltos.launcher.runtime.RuntimePackageManager
 import com.saltos.launcher.runtime.RuntimeSpec
 import com.saltos.mcengine.auth.AuthException
+import com.saltos.mcengine.auth.DeviceCodeResponse
 import com.saltos.mcengine.auth.MicrosoftAuthManager
 import com.saltos.mcengine.auth.MinecraftSession
 import com.saltos.mcengine.instance.InstanceConfig
@@ -606,6 +607,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     fun startDeviceCodeSignIn() {
         authJob?.cancel()
+        clearPendingDeviceCode()
         val authManager = MicrosoftAuthManager(clientId = _uiState.value.msaClientId)
 
         authJob = viewModelScope.launch {
@@ -617,41 +619,12 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
             }
             try {
                 val deviceCode = authManager.requestDeviceCode()
-                _uiState.update {
-                    it.copy(
-                        authState = AuthUiState.DeviceCodePending(
-                            userCode = deviceCode.userCode,
-                            verificationUri = deviceCode.verificationUri,
-                            expiresInSeconds = deviceCode.expiresInSeconds,
-                            elapsedSeconds = 0,
-                            message = deviceCode.message
-                        )
-                    )
-                }
-
-                val session = authManager.pollDeviceCodeAndAuthenticate(deviceCode) { elapsed ->
-                    _uiState.update { state ->
-                        val pending = state.authState as? AuthUiState.DeviceCodePending
-                        if (pending != null) {
-                            state.copy(authState = pending.copy(elapsedSeconds = elapsed))
-                        } else {
-                            state
-                        }
-                    }
-                }
-
-                persistSession(session)
-                _uiState.update {
-                    it.copy(
-                        authState = AuthUiState.SignedIn(session = session),
-                        authError = null,
-                        launchError = null
-                    )
-                }
-                emitSnackbar("Signed in as ${session.profile.username}.")
+                savePendingDeviceCode(deviceCode)
+                runDeviceCodePolling(authManager, deviceCode)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: AuthException) {
+                clearPendingDeviceCode()
                 _uiState.update {
                     it.copy(
                         authState = AuthUiState.SignedOut,
@@ -659,6 +632,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                     )
                 }
             } catch (t: Throwable) {
+                clearPendingDeviceCode()
                 _uiState.update {
                     it.copy(
                         authState = AuthUiState.SignedOut,
@@ -669,9 +643,69 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private suspend fun runDeviceCodePolling(
+        authManager: MicrosoftAuthManager,
+        deviceCode: DeviceCodeResponse
+    ) {
+        _uiState.update {
+            it.copy(
+                authState = AuthUiState.DeviceCodePending(
+                    userCode = deviceCode.userCode,
+                    verificationUri = deviceCode.verificationUri,
+                    expiresInSeconds = deviceCode.expiresInSeconds,
+                    elapsedSeconds = 0,
+                    message = deviceCode.message
+                )
+            )
+        }
+
+        try {
+            val session = authManager.pollDeviceCodeAndAuthenticate(deviceCode) { elapsed ->
+                _uiState.update { state ->
+                    val pending = state.authState as? AuthUiState.DeviceCodePending
+                    if (pending != null) {
+                        state.copy(authState = pending.copy(elapsedSeconds = elapsed))
+                    } else {
+                        state
+                    }
+                }
+            }
+
+            clearPendingDeviceCode()
+            persistSession(session)
+            _uiState.update {
+                it.copy(
+                    authState = AuthUiState.SignedIn(session = session),
+                    authError = null,
+                    launchError = null
+                )
+            }
+            emitSnackbar("Signed in as ${session.profile.username}.")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: AuthException) {
+            clearPendingDeviceCode()
+            _uiState.update {
+                it.copy(
+                    authState = AuthUiState.SignedOut,
+                    authError = err.message ?: "Microsoft authentication failed."
+                )
+            }
+        } catch (t: Throwable) {
+            clearPendingDeviceCode()
+            _uiState.update {
+                it.copy(
+                    authState = AuthUiState.SignedOut,
+                    authError = t.message ?: "Unexpected sign-in error."
+                )
+            }
+        }
+    }
+
     fun cancelDeviceCodeSignIn() {
         authJob?.cancel()
         authJob = null
+        clearPendingDeviceCode()
         _uiState.update {
             it.copy(
                 authState = AuthUiState.SignedOut,
@@ -713,6 +747,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     fun signOut() {
         authJob?.cancel()
         authJob = null
+        clearPendingDeviceCode()
         viewModelScope.launch(Dispatchers.IO) {
             if (sessionFile.exists()) sessionFile.delete()
         }
@@ -1010,13 +1045,57 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
 
     private fun restorePersistedSession() {
         viewModelScope.launch(Dispatchers.IO) {
-            if (!sessionFile.isFile) return@launch
-            val session = runCatching {
-                json.decodeFromString<MinecraftSession>(sessionFile.readText(Charsets.UTF_8))
-            }.getOrNull() ?: return@launch
+            val session = if (sessionFile.isFile) {
+                runCatching {
+                    json.decodeFromString<MinecraftSession>(sessionFile.readText(Charsets.UTF_8))
+                }.getOrNull()
+            } else {
+                null
+            }
 
-            _uiState.update { it.copy(authState = AuthUiState.SignedIn(session = session)) }
+            if (session != null) {
+                clearPendingDeviceCode()
+                _uiState.update { it.copy(authState = AuthUiState.SignedIn(session = session)) }
+                return@launch
+            }
+
+            val pending = loadValidPendingDeviceCode() ?: return@launch
+            withContext(Dispatchers.Main) {
+                authJob?.cancel()
+                val authManager = MicrosoftAuthManager(clientId = _uiState.value.msaClientId)
+                authJob = viewModelScope.launch {
+                    runDeviceCodePolling(authManager, pending)
+                }
+            }
         }
+    }
+
+    private fun savePendingDeviceCode(deviceCode: DeviceCodeResponse) {
+        val expiresAtMs = System.currentTimeMillis() + (deviceCode.expiresInSeconds * 1000L)
+        prefs.edit()
+            .putString(KEY_PENDING_DEVICE_CODE_JSON, json.encodeToString(deviceCode))
+            .putLong(KEY_PENDING_DEVICE_CODE_EXPIRES_MS, expiresAtMs)
+            .apply()
+    }
+
+    private fun loadValidPendingDeviceCode(): DeviceCodeResponse? {
+        val raw = prefs.getString(KEY_PENDING_DEVICE_CODE_JSON, null) ?: return null
+        val expiresAtMs = prefs.getLong(KEY_PENDING_DEVICE_CODE_EXPIRES_MS, 0L)
+        val remainingSec = ((expiresAtMs - System.currentTimeMillis()) / 1000L).toInt()
+        if (remainingSec <= 5) {
+            clearPendingDeviceCode()
+            return null
+        }
+        return runCatching {
+            json.decodeFromString<DeviceCodeResponse>(raw).copy(expiresInSeconds = remainingSec)
+        }.getOrNull()
+    }
+
+    private fun clearPendingDeviceCode() {
+        prefs.edit()
+            .remove(KEY_PENDING_DEVICE_CODE_JSON)
+            .remove(KEY_PENDING_DEVICE_CODE_EXPIRES_MS)
+            .apply()
     }
 
     private suspend fun persistSession(session: MinecraftSession) = withContext(Dispatchers.IO) {
@@ -1054,6 +1133,8 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_FRAME_PACING = "frame_pacing_enabled"
         private const val KEY_TARGET_FPS = "target_fps"
         private const val KEY_OFFLINE_FALLBACK = "allow_offline_fallback"
+        private const val KEY_PENDING_DEVICE_CODE_JSON = "pending_device_code_json"
+        private const val KEY_PENDING_DEVICE_CODE_EXPIRES_MS = "pending_device_code_expires_ms"
 
         const val DEFAULT_MSA_CLIENT_ID = "656b70b4-21c4-443c-807c-e06115b1221a"
         private const val PLACEHOLDER_MSA_CLIENT_ID = "00000000-0000-0000-0000-000000000000"
