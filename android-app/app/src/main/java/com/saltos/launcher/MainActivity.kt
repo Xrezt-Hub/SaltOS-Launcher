@@ -41,6 +41,8 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: LauncherViewModel
     private val crashLogFile: File by lazy { File(filesDir, LAST_CRASH_FILENAME) }
+    private var lastDisplayedGameLogMs: Long = 0L
+    private var showingDiagnostics: Boolean = false
 
     private val importPluginLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -85,6 +87,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashRecorder()
+        lastDisplayedGameLogMs = latestGameLogTimestampMs()
 
         val previousCrash = readAndClearPreviousCrash()
         if (previousCrash != null) {
@@ -99,7 +102,19 @@ class MainActivity : ComponentActivity() {
         launchLauncherUi()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (showingDiagnostics) return
+        val recentGameLog = readNewerGameSessionLog() ?: return
+        showCrashDiagnosticsScreen(
+            title = "SaltOS — Last Game Session Log",
+            stackTrace = recentGameLog,
+            allowContinue = true
+        )
+    }
+
     private fun launchLauncherUi() {
+        showingDiagnostics = false
         try {
             enableEdgeToEdge()
 
@@ -189,6 +204,65 @@ class MainActivity : ComponentActivity() {
         }.getOrNull()
     }
 
+    private fun findGameLogFiles(): List<File> {
+        val results = mutableListOf<File>()
+        val instancesDir = File(filesDir, "instances")
+        if (instancesDir.isDirectory) {
+            runCatching {
+                instancesDir.walkTopDown()
+                    .maxDepth(4)
+                    .filter { file ->
+                        file.isFile && (
+                            file.name == "saltos-jvm.log" ||
+                                file.name == "latest.log" ||
+                                (file.name.startsWith("hs_err") && file.name.endsWith(".log"))
+                            )
+                    }
+                    .forEach { results += it }
+            }
+        }
+        val launchErr = File(filesDir, "logs/latest-launch-error.txt")
+        if (launchErr.isFile) {
+            results += launchErr
+        }
+        return results
+    }
+
+    private fun latestGameLogTimestampMs(): Long {
+        return findGameLogFiles().maxOfOrNull { it.lastModified() } ?: 0L
+    }
+
+    private fun readNewerGameSessionLog(): String? {
+        val newerFiles = findGameLogFiles()
+            .filter { it.lastModified() > lastDisplayedGameLogMs && it.length() > 0L }
+            .sortedBy { file ->
+                when {
+                    file.name.startsWith("hs_err") -> 0
+                    file.name == "saltos-jvm.log" -> 1
+                    file.name == "latest.log" -> 2
+                    else -> 3
+                }
+            }
+        if (newerFiles.isEmpty()) return null
+
+        val maxModified = newerFiles.maxOf { it.lastModified() }
+        lastDisplayedGameLogMs = maxOf(lastDisplayedGameLogMs, maxModified)
+
+        val sections = newerFiles.mapNotNull { file ->
+            runCatching {
+                val text = file.readText(Charsets.UTF_8).trim()
+                if (text.isBlank()) return@runCatching null
+                val tail = if (text.length > MAX_LOG_SECTION_CHARS) {
+                    "...(truncated)...\n" + text.takeLast(MAX_LOG_SECTION_CHARS)
+                } else {
+                    text
+                }
+                "=== ${file.name} ===\n$tail"
+            }.getOrNull()
+        }
+        return sections.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+    }
+
     private fun formatStackTrace(t: Throwable): String {
         val sw = StringWriter()
         t.printStackTrace(PrintWriter(sw))
@@ -200,6 +274,7 @@ class MainActivity : ComponentActivity() {
         stackTrace: String,
         allowContinue: Boolean
     ) {
+        showingDiagnostics = true
         val dp = resources.displayMetrics.density
         val pad = (18 * dp).toInt()
 
@@ -238,7 +313,7 @@ class MainActivity : ComponentActivity() {
 
         if (allowContinue) {
             val continueBtn = Button(this).apply {
-                text = "Launch Anyway"
+                text = if (title.contains("Game Session")) "Return to Launcher" else "Launch Anyway"
                 setOnClickListener { launchLauncherUi() }
             }
             buttonRow.addView(continueBtn)
@@ -314,5 +389,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val LAST_CRASH_FILENAME = "last_crash.txt"
+        private const val MAX_LOG_SECTION_CHARS = 12_000
     }
 }

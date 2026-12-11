@@ -434,6 +434,7 @@ class GameLaunchCoordinator(
         args += "-Dsaltos.instance.id=${config.id}"
         args += "-Dsaltos.renderer.plugin=${plugin.id}"
         args += "-Dsaltos.lwjgl.bridge=true"
+        args += "-XX:ErrorFile=${placeholders["game_directory"]}/hs_err_saltos.log"
 
         // Profile-defined JVM arguments with placeholder substitution.
         // Translate CLI-only flags (-cp / -classpath / -p / --module-path) into

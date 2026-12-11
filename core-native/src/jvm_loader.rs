@@ -11,6 +11,10 @@
 //! through `JNI_CreateJavaVM`.
 
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::fs::OpenOptions;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -264,6 +268,37 @@ pub fn prepare_jvm_options(config: &JvmLaunchConfig) -> Result<Vec<CString>, Jvm
 
 /// Loads `libjvm.so`, creates an in-process JVM via `JNI_CreateJavaVM`, invokes
 /// `main(String[] args)` on `config.main_class`, and cleanly destroys the JVM on return.
+#[cfg(unix)]
+fn redirect_stdio_to_log(working_dir: Option<&Path>, libjvm_path: &Path, main_class: &str) {
+    let Some(dir) = working_dir else { return };
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    let log_path = dir.join("saltos-jvm.log");
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+    {
+        let _ = writeln!(
+            file,
+            "[SaltOS JVM] libjvm={} | mainClass={}",
+            libjvm_path.display(),
+            main_class
+        );
+        let _ = file.flush();
+        let fd = file.as_raw_fd();
+        unsafe {
+            libc::dup2(fd, libc::STDOUT_FILENO);
+            libc::dup2(fd, libc::STDERR_FILENO);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn redirect_stdio_to_log(_working_dir: Option<&Path>, _libjvm_path: &Path, _main_class: &str) {}
+
 pub fn launch_in_process_jvm(config: &JvmLaunchConfig) -> Result<(), JvmLoaderError> {
     if !config.libjvm_path.exists() {
         return Err(JvmLoaderError::InvalidPath {
@@ -288,6 +323,7 @@ pub fn launch_in_process_jvm(config: &JvmLaunchConfig) -> Result<(), JvmLoaderEr
     let _active_guard = ActiveGuard;
 
     configure_working_dir(config.working_dir.as_deref())?;
+    redirect_stdio_to_log(config.working_dir.as_deref(), &config.libjvm_path, &config.main_class);
     configure_ld_library_path(&config.library_search_paths)?;
     let c_options = prepare_jvm_options(config)?;
 
@@ -338,8 +374,10 @@ pub fn launch_in_process_jvm(config: &JvmLaunchConfig) -> Result<(), JvmLoaderEr
     };
 
     if rc != JNI_OK || raw_vm.is_null() || raw_env_void.is_null() {
+        eprintln!("[SaltOS JVM] JNI_CreateJavaVM failed with code {rc}");
         return Err(JvmLoaderError::VmCreationFailed(rc));
     }
+    eprintln!("[SaltOS JVM] JNI_CreateJavaVM succeeded; invoking {}", config.main_class);
 
     // Keep libjvm.so resident for the remainder of the process lifetime.
     libjvm.keep_resident();
