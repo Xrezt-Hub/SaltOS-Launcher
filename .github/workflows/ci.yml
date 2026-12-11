@@ -1,0 +1,203 @@
+# Copyright (c) 2026 Xrezt-Hub. All rights reserved.
+# Proprietary and confidential. Unauthorized copying, distribution, or
+# modification of this file, via any medium, is strictly prohibited.
+
+name: SaltOS CI & License Firewall
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_NDK_VERSION: "27.2.12479018"
+  ANDROID_MIN_API: "29"
+  GRADLE_VERSION: "8.11.1"
+
+jobs:
+  license-firewall:
+    name: License Firewall (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify License Firewall policy files
+        run: |
+          set -euo pipefail
+          test -f core-native/LICENSE_FIREWALL.md
+          test -f core-native/deny.toml
+          grep -q 'publish = false' core-native/Cargo.toml
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Enforce SPDX license, advisory, and ban firewall
+        working-directory: core-native
+        run: cargo deny check licenses advisories bans
+
+  build-rust-android:
+    name: Build Rust Android Core (16 KB ELF Verified)
+    needs: [license-firewall]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core-native
+
+      - name: Set up Android SDK & NDK r27+
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build libsaltos_core.so for arm64-v8a & x86_64
+        working-directory: core-native
+        run: |
+          set -euo pipefail
+          cargo ndk \
+            -t arm64-v8a \
+            -t x86_64 \
+            -p "${ANDROID_MIN_API}" \
+            -o ./jniLibs \
+            build --release
+
+      - name: Verify 16 KB (0x4000) ELF LOAD segment alignment
+        working-directory: core-native
+        run: |
+          set -euo pipefail
+          for abi in arm64-v8a x86_64; do
+            so_file="jniLibs/${abi}/libsaltos_core.so"
+            echo "=== Inspecting ${so_file} ==="
+            test -f "${so_file}"
+            readelf -l "${so_file}"
+
+            load_count=$(readelf -lW "${so_file}" | awk '$1 == "LOAD" { count++ } END { print count + 0 }')
+            if [ "${load_count}" -eq 0 ]; then
+              echo "::error::No ELF LOAD segments found in ${so_file}"
+              exit 1
+            fi
+
+            bad_align=$(readelf -lW "${so_file}" | awk '$1 == "LOAD" && $NF !~ /^0x0*4000$/ { print $0 }')
+            if [ -n "${bad_align}" ]; then
+              echo "::error::ELF LOAD segment in ${so_file} is not 16 KB (0x4000) aligned:"
+              echo "${bad_align}"
+              exit 1
+            fi
+            echo "OK: All ${load_count} LOAD segments in ${so_file} are aligned to 0x4000 (16 KB)."
+          done
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saltos-jnilibs
+          path: core-native/jniLibs
+          if-no-files-found: error
+          retention-days: 14
+
+  build-android-apk:
+    name: Test & Assemble Android Debug APK
+    needs: [license-firewall, build-rust-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Rust jniLibs artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: saltos-jnilibs
+          path: android-app/app/src/main/jniLibs
+
+      - name: Verify native libraries in jniLibs
+        run: |
+          set -euo pipefail
+          ls -la android-app/app/src/main/jniLibs/arm64-v8a/libsaltos_core.so
+          ls -la android-app/app/src/main/jniLibs/x86_64/libsaltos_core.so
+
+      - name: Set up Android SDK (API 36)
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses & install API 36 platform
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Build lwjgl-bridge JAR
+        working-directory: android-app
+        run: |
+          set -euo pipefail
+          if [ -x "./gradlew" ]; then
+            ./gradlew :lwjgl-bridge:jar --stacktrace
+          else
+            gradle :lwjgl-bridge:jar --stacktrace
+          fi
+          ls -la ../lwjgl-bridge/build/libs/saltos-lwjgl-bridge.jar
+
+      - name: Run mc-engine unit tests
+        working-directory: android-app
+        run: |
+          set -euo pipefail
+          if [ -x "./gradlew" ]; then
+            ./gradlew :mc-engine:testDebugUnitTest --stacktrace
+          else
+            gradle :mc-engine:testDebugUnitTest --stacktrace
+          fi
+
+      - name: Assemble Android Debug APK
+        working-directory: android-app
+        run: |
+          set -euo pipefail
+          if [ -x "./gradlew" ]; then
+            ./gradlew :app:assembleDebug --stacktrace
+          else
+            gradle :app:assembleDebug --stacktrace
+          fi
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saltos-launcher-debug-apk
+          path: android-app/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
