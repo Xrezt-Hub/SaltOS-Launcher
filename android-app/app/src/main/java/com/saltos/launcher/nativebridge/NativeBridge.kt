@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Xrezt-Hub. All rights reserved.
-// Proprietary and confidential. Unauthorized copying or distribution is strictly prohibited.
+// Proprietary and confidential. Unauthorized copying, distribution, or
+// modification of this file, via any medium, is strictly prohibited.
 
 package com.saltos.launcher.nativebridge
 
@@ -65,7 +66,11 @@ object NativeBridge {
     fun initialize(config: CoreInitConfig): Result<NativeStatus> {
         ensureLoaded().onFailure { return Result.failure(it) }
         val payload = json.encodeToString(config)
-        val status = NativeStatus.fromCode(initCore(payload))
+        val rawCode = runCatching { initCore(payload) }.getOrElse { err ->
+            loadError = err
+            return Result.failure(err)
+        }
+        val status = NativeStatus.fromCode(rawCode)
         if (status == NativeStatus.OK) {
             coreInitialized.set(true)
             return Result.success(status)
@@ -110,7 +115,9 @@ object NativeBridge {
                 NativeBridgeException(NativeStatus.ERR_LIBRARY_NOT_LOADED, "Native core library is not loaded")
             )
         }
-        val status = NativeStatus.fromCode(loadRendererPlugin(pluginSoPath, expectedAbiVersion))
+        val rawCode = runCatching { loadRendererPlugin(pluginSoPath, expectedAbiVersion) }
+            .getOrElse { return Result.failure(it) }
+        val status = NativeStatus.fromCode(rawCode)
         return if (status == NativeStatus.OK) {
             Result.success(status)
         } else {
@@ -123,7 +130,8 @@ object NativeBridge {
      */
     fun detachRendererPlugin(): NativeStatus {
         if (!libraryLoaded.get()) return NativeStatus.ERR_LIBRARY_NOT_LOADED
-        return NativeStatus.fromCode(unloadRendererPlugin())
+        return runCatching { NativeStatus.fromCode(unloadRendererPlugin()) }
+            .getOrDefault(NativeStatus.ERR_INTERNAL)
     }
 
     /**
@@ -135,14 +143,16 @@ object NativeBridge {
                 NativeBridgeException(NativeStatus.ERR_NOT_INITIALIZED, "Native core must be initialized before launchJvm")
             )
         }
-        val code = launchJvm(
-            libJvmPath = request.libJvmPath,
-            libraryPaths = request.libraryPaths.toTypedArray(),
-            jvmArgs = request.jvmArgs.toTypedArray(),
-            mainClass = request.mainClass,
-            gameArgs = request.gameArgs.toTypedArray(),
-            workingDir = request.workingDir
-        )
+        val code = runCatching {
+            launchJvm(
+                libJvmPath = request.libJvmPath,
+                libraryPaths = request.libraryPaths.toTypedArray(),
+                jvmArgs = request.jvmArgs.toTypedArray(),
+                mainClass = request.mainClass,
+                gameArgs = request.gameArgs.toTypedArray(),
+                workingDir = request.workingDir
+            )
+        }.getOrElse { return Result.failure(it) }
         val status = NativeStatus.fromCode(code)
         return if (status == NativeStatus.OK) {
             Result.success(status)
@@ -156,7 +166,8 @@ object NativeBridge {
      */
     fun updateSurface(surface: Surface?, width: Int, height: Int, dpi: Float): NativeStatus {
         if (!coreInitialized.get()) return NativeStatus.ERR_NOT_INITIALIZED
-        return NativeStatus.fromCode(onSurfaceChanged(surface, width, height, dpi))
+        return runCatching { NativeStatus.fromCode(onSurfaceChanged(surface, width, height, dpi)) }
+            .getOrDefault(NativeStatus.ERR_SURFACE_ERROR)
     }
 
     /**
@@ -164,16 +175,18 @@ object NativeBridge {
      */
     fun dispatchInput(event: NativeInputEvent): NativeStatus {
         if (!coreInitialized.get()) return NativeStatus.ERR_NOT_INITIALIZED
-        return NativeStatus.fromCode(
-            pushInputEvent(
-                eventType = event.type.code,
-                code = event.code,
-                x = event.x,
-                y = event.y,
-                action = event.action,
-                timestampNanos = event.timestampNanos
+        return runCatching {
+            NativeStatus.fromCode(
+                pushInputEvent(
+                    eventType = event.type.code,
+                    code = event.code,
+                    x = event.x,
+                    y = event.y,
+                    action = event.action,
+                    timestampNanos = event.timestampNanos
+                )
             )
-        )
+        }.getOrDefault(NativeStatus.ERR_INTERNAL)
     }
 
     /**
@@ -181,7 +194,8 @@ object NativeBridge {
      */
     fun shutdown(): NativeStatus {
         if (!libraryLoaded.get()) return NativeStatus.ERR_LIBRARY_NOT_LOADED
-        val status = NativeStatus.fromCode(shutdownCore())
+        val status = runCatching { NativeStatus.fromCode(shutdownCore()) }
+            .getOrDefault(NativeStatus.ERR_INTERNAL)
         if (status == NativeStatus.OK) {
             coreInitialized.set(false)
         }

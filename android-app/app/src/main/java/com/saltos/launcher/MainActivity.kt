@@ -4,9 +4,19 @@
 
 package com.saltos.launcher
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,15 +34,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.PrintWriter
+import java.io.StringWriter
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var viewModel: LauncherViewModel
+    private val crashLogFile: File by lazy { File(filesDir, LAST_CRASH_FILENAME) }
 
     private val importPluginLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri == null) return@registerForActivityResult
+        if (uri == null || !::viewModel.isInitialized) return@registerForActivityResult
         val stream = contentResolver.openInputStream(uri)
         if (stream == null) {
             Toast.makeText(this, "Unable to read plugin bundle.", Toast.LENGTH_SHORT).show()
@@ -44,7 +57,7 @@ class MainActivity : ComponentActivity() {
     private val importModLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri == null) return@registerForActivityResult
+        if (uri == null || !::viewModel.isInitialized) return@registerForActivityResult
         lifecycleScope.launch {
             val tempJar = copyUriToTempJar(uri)
             if (tempJar == null) {
@@ -57,38 +70,64 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        installCrashRecorder()
 
-        viewModel = ViewModelProvider(
-            this,
-            ViewModelProvider.AndroidViewModelFactory.getInstance(application)
-        )[LauncherViewModel::class.java]
-
-        // Initialize Rust core-native safely if libsaltos_core.so is packaged for this ABI
-        NativeBridge.initialize(
-            CoreInitConfig(
-                appFilesDir = filesDir.absolutePath,
-                cacheDir = cacheDir.absolutePath
+        val previousCrash = readAndClearPreviousCrash()
+        if (previousCrash != null) {
+            showCrashDiagnosticsScreen(
+                title = "SaltOS Launcher — Previous Crash Log",
+                stackTrace = previousCrash,
+                allowContinue = true
             )
-        )
+            return
+        }
 
-        setContent {
-            SaltTheme {
-                SaltLauncherApp(
-                    viewModel = viewModel,
-                    onRequestImportPlugin = {
-                        importPluginLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
-                    },
-                    onRequestImportMod = {
-                        importModLauncher.launch(
-                            arrayOf("application/java-archive", "application/octet-stream", "*/*")
-                        )
-                    },
-                    onStartGameActivity = { launchIntent ->
-                        startActivity(launchIntent)
-                    }
+        launchLauncherUi()
+    }
+
+    private fun launchLauncherUi() {
+        try {
+            enableEdgeToEdge()
+
+            viewModel = ViewModelProvider(
+                this,
+                ViewModelProvider.AndroidViewModelFactory.getInstance(application)
+            )[LauncherViewModel::class.java]
+
+            // Initialize Rust core-native safely if libsaltos_core.so is packaged for this ABI
+            NativeBridge.initialize(
+                CoreInitConfig(
+                    appFilesDir = filesDir.absolutePath,
+                    cacheDir = cacheDir.absolutePath
                 )
+            )
+
+            setContent {
+                SaltTheme {
+                    SaltLauncherApp(
+                        viewModel = viewModel,
+                        onRequestImportPlugin = {
+                            importPluginLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
+                        },
+                        onRequestImportMod = {
+                            importModLauncher.launch(
+                                arrayOf("application/java-archive", "application/octet-stream", "*/*")
+                            )
+                        },
+                        onStartGameActivity = { launchIntent ->
+                            startActivity(launchIntent)
+                        }
+                    )
+                }
             }
+        } catch (t: Throwable) {
+            val trace = formatStackTrace(t)
+            persistCrashTrace(trace)
+            showCrashDiagnosticsScreen(
+                title = "SaltOS Launcher — Startup Error",
+                stackTrace = trace,
+                allowContinue = false
+            )
         }
     }
 
@@ -97,6 +136,108 @@ class MainActivity : ComponentActivity() {
             NativeBridge.shutdown()
         }
         super.onDestroy()
+    }
+
+    private fun installCrashRecorder() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val trace = "Thread: ${thread.name}\n\n${formatStackTrace(throwable)}"
+                persistCrashTrace(trace)
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun persistCrashTrace(trace: String) {
+        runCatching {
+            crashLogFile.writeText(trace, Charsets.UTF_8)
+        }
+    }
+
+    private fun readAndClearPreviousCrash(): String? {
+        return runCatching {
+            if (!crashLogFile.isFile) return@runCatching null
+            val content = crashLogFile.readText(Charsets.UTF_8).takeIf { it.isNotBlank() }
+            crashLogFile.delete()
+            content
+        }.getOrNull()
+    }
+
+    private fun formatStackTrace(t: Throwable): String {
+        val sw = StringWriter()
+        t.printStackTrace(PrintWriter(sw))
+        return sw.toString()
+    }
+
+    private fun showCrashDiagnosticsScreen(
+        title: String,
+        stackTrace: String,
+        allowContinue: Boolean
+    ) {
+        val dp = resources.displayMetrics.density
+        val pad = (18 * dp).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0A0D14"))
+            setPadding(pad, (44 * dp).toInt(), pad, pad)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val header = TextView(this).apply {
+            text = title
+            setTextColor(Color.parseColor("#F87171"))
+            textSize = 18f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        root.addView(header)
+
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (12 * dp).toInt(), 0, (12 * dp).toInt())
+        }
+
+        val copyBtn = Button(this).apply {
+            text = "Copy Crash Log"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("SaltOS Crash Log", stackTrace))
+                Toast.makeText(this@MainActivity, "Crash log copied", Toast.LENGTH_SHORT).show()
+            }
+        }
+        buttonRow.addView(copyBtn)
+
+        if (allowContinue) {
+            val continueBtn = Button(this).apply {
+                text = "Launch Anyway"
+                setOnClickListener { launchLauncherUi() }
+            }
+            buttonRow.addView(continueBtn)
+        }
+        root.addView(buttonRow)
+
+        val scrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val traceView = TextView(this).apply {
+            text = stackTrace
+            setTextColor(Color.parseColor("#F1F5F9"))
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        scrollView.addView(traceView)
+        root.addView(scrollView)
+
+        setContentView(root)
     }
 
     private suspend fun copyUriToTempJar(uri: Uri): File? = withContext(Dispatchers.IO) {
@@ -128,5 +269,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }.getOrNull()
+    }
+
+    companion object {
+        private const val LAST_CRASH_FILENAME = "last_crash.txt"
     }
 }
