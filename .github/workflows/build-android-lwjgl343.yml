@@ -55,7 +55,7 @@ jobs:
       - name: Build static libffi (MIT) for aarch64-linux-android29
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/work/sysroot"
+          mkdir -p "$RUNNER_TEMP/work/sysroot" "$RUNNER_TEMP/work/out/arm64-v8a"
           cd "$RUNNER_TEMP/work"
           curl -fsSL -o libffi.tar.gz "https://github.com/libffi/libffi/releases/download/v3.4.7/libffi-3.4.7.tar.gz"
           tar -xzf libffi.tar.gz
@@ -71,7 +71,7 @@ jobs:
           make -j"$(nproc)"
           make install
 
-      - name: Build static FreeType (FTL) for aarch64-linux-android29
+      - name: Build shared libfreetype.so (FTL, 16 KB ELF) for aarch64-linux-android29
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/work"
@@ -83,7 +83,8 @@ jobs:
             -DANDROID_PLATFORM=android-29 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname,libfreetype.so" \
             -DFT_DISABLE_ZLIB=TRUE \
             -DFT_DISABLE_BZIP2=TRUE \
             -DFT_DISABLE_PNG=TRUE \
@@ -92,6 +93,7 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/work/sysroot"
           cmake --build freetype-build -j"$(nproc)"
           cmake --install freetype-build
+          cp -L "$RUNNER_TEMP/work/sysroot/lib/libfreetype.so" "$RUNNER_TEMP/work/out/arm64-v8a/libfreetype.so"
 
       - name: Clone LWJGL ${{ inputs.lwjgl_version }} and run Ant code generator
         run: |
@@ -126,7 +128,7 @@ jobs:
             -shared -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1
           )
 
-          compile_dir() {
+          compile_list() {
             local mod="$1"
             shift
             local mod_obj="${OBJ}/${mod}"
@@ -139,82 +141,50 @@ jobs:
             done
           }
 
-          # 1. liblwjgl.so (core + libffi + Android API 29-compatible POSIX bindings)
+          # 1. liblwjgl.so (core + libffi + Android API 29-safe POSIX bindings)
           CORE_SRCS=()
           while IFS= read -r f; do CORE_SRCS+=("$f"); done < <(
-            find \
-              "${LWJGL}/modules/lwjgl/core/src/main/c" \
-              "${LWJGL}/modules/lwjgl/core/src/generated/c" \
-              -name '*.c' \
-              ! -path '*/windows/*' \
-              ! -path '*/macos/*' \
-              ! -path '*/freebsd/*' \
-              ! -path '*/liburing/*' \
-              ! -name '*X11*' \
-              ! -name '*Xlib*' \
-              ! -name '*Visual*' \
-              ! -name '*UIO*' \
-              | sort
+            find "${LWJGL}/modules/lwjgl/core/src/main/c" -maxdepth 1 -name '*.c' | sort
+            find "${LWJGL}/modules/lwjgl/core/src/generated/c" -maxdepth 1 -name '*.c' | sort
+            find "${LWJGL}/modules/lwjgl/core/src/generated/c/libffi" -name '*.c' | sort
+            for name in DynamicLinkLoader Errno FCNTL PThread Socket UNISTD; do
+              f="${LWJGL}/modules/lwjgl/core/src/generated/c/linux/org_lwjgl_system_linux_${name}.c"
+              [ -f "$f" ] && echo "$f"
+            done
           )
-          EXTRA_CFLAGS="-I${LWJGL}/modules/lwjgl/core/src/main/c/libffi"
-          compile_dir core "${CORE_SRCS[@]}"
+          EXTRA_CFLAGS=""
+          compile_list core "${CORE_SRCS[@]}"
           "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl.so \
             "${OBJ}/core"/*.o "${SYSROOT}/lib/libffi.a" \
             -ldl -llog -lm \
             -o "${OUT}/liblwjgl.so"
 
-          # 2. liblwjgl_opengl.so
+          # 2. liblwjgl_opengl.so (generated JNI bindings only, excluding desktop WGL/GLX/CGL)
           OPENGL_SRCS=()
           while IFS= read -r f; do OPENGL_SRCS+=("$f"); done < <(
-            find \
-              "${LWJGL}/modules/lwjgl/opengl/src/main/c" \
-              "${LWJGL}/modules/lwjgl/opengl/src/generated/c" \
-              -name '*.c' \
-              ! -path '*/windows/*' \
-              ! -path '*/macos/*' \
-              ! -name '*GLX*' \
-              ! -name '*WGL*' \
-              ! -name '*CGL*' \
-              2>/dev/null | sort
+            find "${LWJGL}/modules/lwjgl/opengl/src/generated/c" -maxdepth 1 -name '*.c' \
+              ! -name '*WGL*' ! -name '*GLX*' ! -name '*CGL*' | sort
           )
           EXTRA_CFLAGS="-I${LWJGL}/modules/lwjgl/opengl/src/main/c"
-          compile_dir opengl "${OPENGL_SRCS[@]}"
+          compile_list opengl "${OPENGL_SRCS[@]}"
           "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl_opengl.so \
             "${OBJ}/opengl"/*.o \
             -ldl -llog \
             -o "${OUT}/liblwjgl_opengl.so"
 
-          # 3. liblwjgl_stb.so
+          # 3. liblwjgl_stb.so (generated JNI bindings only; stb_vorbis.c is #included by generated C)
           STB_SRCS=()
           while IFS= read -r f; do STB_SRCS+=("$f"); done < <(
-            find \
-              "${LWJGL}/modules/lwjgl/stb/src/main/c" \
-              "${LWJGL}/modules/lwjgl/stb/src/generated/c" \
-              -name '*.c' 2>/dev/null | sort
+            find "${LWJGL}/modules/lwjgl/stb/src/generated/c" -maxdepth 1 -name '*.c' | sort
           )
-          EXTRA_CFLAGS="-I${LWJGL}/modules/lwjgl/stb/src/main/c"
-          compile_dir stb "${STB_SRCS[@]}"
+          EXTRA_CFLAGS="-isystem ${LWJGL}/modules/lwjgl/stb/src/main/c"
+          compile_list stb "${STB_SRCS[@]}"
           "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl_stb.so \
             "${OBJ}/stb"/*.o \
             -lm -llog \
             -o "${OUT}/liblwjgl_stb.so"
 
-          # 4. liblwjgl_freetype.so
-          FT_SRCS=()
-          while IFS= read -r f; do FT_SRCS+=("$f"); done < <(
-            find \
-              "${LWJGL}/modules/lwjgl/freetype/src/main/c" \
-              "${LWJGL}/modules/lwjgl/freetype/src/generated/c" \
-              -name '*.c' 2>/dev/null | sort
-          )
-          EXTRA_CFLAGS="-I${SYSROOT}/include/freetype2 -I${LWJGL}/modules/lwjgl/freetype/src/main/c"
-          compile_dir freetype "${FT_SRCS[@]}"
-          "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl_freetype.so \
-            "${OBJ}/freetype"/*.o "${SYSROOT}/lib/libfreetype.a" \
-            -lm -llog \
-            -o "${OUT}/liblwjgl_freetype.so"
-
-          # 5. liblwjgl_tinyfd.so (minimal no-op JNI shared library for Android)
+          # 4. liblwjgl_tinyfd.so (minimal no-op JNI shared library for Android)
           cat > "$RUNNER_TEMP/work/tinyfd_stub.c" << 'EOF'
           #include <jni.h>
           JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
