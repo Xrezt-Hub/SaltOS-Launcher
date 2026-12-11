@@ -1,0 +1,63 @@
+# Copyright (c) 2026 Xrezt-Hub. All rights reserved.
+# Proprietary and confidential. Unauthorized copying, distribution, or
+# modification of this file, via any medium, is strictly prohibited.
+#
+# cargo-deny License Firewall for SaltOS Launcher (com.saltos.launcher).
+# Enforces core-native/LICENSE_FIREWALL.md across all direct and transitive
+# Rust dependencies for host and Android 64-bit targets.
+
+[graph]
+targets = [
+    "aarch64-linux-android",
+    "x86_64-linux-android",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+
+# Strict allowlist mode (cargo-deny v2 denies every license not listed below).
+# All copyleft families (GPL-*, LGPL-*, AGPL-*, MPL-*, CC-BY-SA-*) and
+# UNLICENSED crates are unconditionally rejected.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+
+exceptions = []
+
+[licenses.private]
+# Exclude the proprietary Xrezt-Hub workspace crate (publish = false).
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,45 @@
+# Copyright (c) 2026 Xrezt-Hub. All rights reserved.
+# Proprietary and confidential.
+
+# --- Rust / Cargo ---
+target/
+**/target/
+**/*.rs.bk
+*.pdb
+core-native/jniLibs/
+
+# --- Android / Gradle ---
+.gradle/
+**/.gradle/
+build/
+**/build/
+local.properties
+*.keystore
+*.jks
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+captures/
+.cxx/
+.externalNativeBuild/
+jniLibs/*.so
+**/jniLibs/**/*.so
+
+# --- Secrets & Local Configuration ---
+.env
+.env.local
+signing.properties
+
+# --- IDEs & Editors ---
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# --- OS Metadata ---
+.DS_Store
+Thumbs.db
