@@ -1,0 +1,280 @@
+name: Build Android OpenJDK 25 Runtime (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      jdk_major:
+        description: "OpenJDK major version to package (25 for MC 26.x, 21 for MC 1.20.5-1.21.x)"
+        required: true
+        default: "25"
+        type: choice
+        options:
+          - "25"
+          - "21"
+      release_tag:
+        description: "GitHub Release tag for SaltOS runtime assets"
+        required: true
+        default: "runtime-jdk25-android"
+
+permissions:
+  contents: write
+
+jobs:
+  package-android-jdk-arm64:
+    name: Package Android OpenJDK ${{ inputs.jdk_major }} (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Install Packaging Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl dpkg file patchelf python3 xz-utils
+
+      - name: Fetch & Repackage Standalone Android arm64-v8a OpenJDK ${{ inputs.jdk_major }}
+        env:
+          JDK_MAJOR: ${{ inputs.jdk_major }}
+        run: |
+          python3 - << 'EOF'
+          import gzip
+          import os
+          import re
+          import shutil
+          import subprocess
+          import urllib.request
+          from pathlib import Path
+
+          JDK_MAJOR = os.environ.get("JDK_MAJOR", "25").strip()
+          ROOT_PKG = f"openjdk-{JDK_MAJOR}"
+          REPO_BASE = "https://packages-cf.termux.dev/apt/termux-main"
+          INDEX_URLS = [
+              f"{REPO_BASE}/dists/stable/main/binary-aarch64/Packages.gz",
+              f"{REPO_BASE}/dists/stable/main/binary-aarch64/Packages",
+          ]
+
+          work = Path(os.environ["HOME"]) / f"jdk{JDK_MAJOR}-work"
+          debs_dir = work / "debs"
+          extracted = work / "extracted"
+          stage = work / "jdk-stage"
+          for d in (debs_dir, extracted, stage):
+              d.mkdir(parents=True, exist_ok=True)
+
+          # 1. Fetch APT package index for Android aarch64
+          raw_index = None
+          for url in INDEX_URLS:
+              try:
+                  print(f"Fetching {url} ...")
+                  req = urllib.request.Request(url, headers={"User-Agent": "SaltOS-Runtime-Packager/1.0"})
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      data = resp.read()
+                  raw_index = gzip.decompress(data).decode("utf-8", errors="replace") if url.endswith(".gz") else data.decode("utf-8", errors="replace")
+                  break
+              except Exception as exc:
+                  print(f"Fallback from {url}: {exc}")
+
+          if not raw_index:
+              raise RuntimeError("Failed to download Android aarch64 package index.")
+
+          # 2. Parse Debian Packages index
+          packages = {}
+          for stanza in raw_index.strip().split("\n\n"):
+              entry = {}
+              for line in stanza.splitlines():
+                  if ": " in line and not line.startswith(" "):
+                      k, v = line.split(": ", 1)
+                      entry[k.strip()] = v.strip()
+              if "Package" in entry and "Filename" in entry:
+                  packages[entry["Package"]] = entry
+
+          if ROOT_PKG not in packages:
+              raise RuntimeError(f"{ROOT_PKG} not found in Android aarch64 package index.")
+
+          # 3. Recursively resolve runtime shared-library dependencies
+          SKIP_PKGS = {
+              "bash", "dash", "coreutils", "termux-tools", "termux-exec",
+              "termux-am", "termux-am-socket", "termux-keyring", "termux-licenses",
+              "debianutils", "diffutils", "findutils", "gawk", "grep", "gzip",
+              "inetutils", "less", "lsof", "nano", "ncurses-utils", "net-tools",
+              "patch", "procps", "psmisc", "sed", "tar", "unzip", "util-linux",
+              "xz-utils", "ca-certificates-java", "resolv-conf", "command-not-found",
+              "dpkg", "apt", "gpgv", "ed"
+          }
+
+          resolved = []
+          seen = set()
+          queue = [ROOT_PKG]
+          while queue:
+              pkg_name = queue.pop(0)
+              if pkg_name in seen or pkg_name in SKIP_PKGS:
+                  continue
+              if pkg_name not in packages:
+                  print(f"Skipping non-aarch64 or virtual dep: {pkg_name}")
+                  continue
+              seen.add(pkg_name)
+              resolved.append(pkg_name)
+              deps_raw = packages[pkg_name].get("Depends", "")
+              for dep_group in deps_raw.split(","):
+                  dep_group = dep_group.strip()
+                  if not dep_group:
+                      continue
+                  first_alt = dep_group.split("|")[0].strip()
+                  dep_name = re.split(r"[\s(]", first_alt)[0].strip()
+                  if dep_name and dep_name not in seen and dep_name not in SKIP_PKGS:
+                      queue.append(dep_name)
+
+          print(f"Resolved {len(resolved)} Android aarch64 packages: {', '.join(resolved)}")
+
+          # 4. Download and extract all resolved .deb packages
+          for pkg_name in resolved:
+              rel_url = packages[pkg_name]["Filename"]
+              deb_url = f"{REPO_BASE}/{rel_url}"
+              deb_path = debs_dir / Path(rel_url).name
+              print(f"Downloading {pkg_name} ({packages[pkg_name].get('Version', '?')}) ...")
+              req = urllib.request.Request(deb_url, headers={"User-Agent": "SaltOS-Runtime-Packager/1.0"})
+              with urllib.request.urlopen(req, timeout=120) as resp, open(deb_path, "wb") as out:
+                  shutil.copyfileobj(resp, out)
+              subprocess.run(["dpkg-deb", "-x", str(deb_path), str(extracted)], check=True)
+
+          # 5. Locate JDK root via libjvm.so
+          libjvm_matches = list(extracted.rglob("libjvm.so"))
+          if not libjvm_matches:
+              raise RuntimeError(f"libjvm.so not found in extracted {ROOT_PKG} package.")
+          libjvm_path = libjvm_matches[0]
+          jdk_root = libjvm_path.parent.parent.parent
+          print(f"Detected JDK root: {jdk_root} (libjvm: {libjvm_path})")
+
+          shutil.copytree(jdk_root, stage, symlinks=True, dirs_exist_ok=True)
+
+          # 6. Bundle all extracted Android shared libraries into stage/lib/
+          usr_lib = extracted / "data/data/com.termux/files/usr/lib"
+          stage_lib = stage / "lib"
+          stage_lib.mkdir(parents=True, exist_ok=True)
+          copied_libs = 0
+          if usr_lib.is_dir():
+              for item in usr_lib.iterdir():
+                  if ".so" in item.name and (item.is_file() or item.is_symlink()):
+                      dest = stage_lib / item.name
+                      if dest.exists() or dest.is_symlink():
+                          dest.unlink()
+                      if item.is_symlink():
+                          target = os.readlink(item)
+                          if not os.path.isabs(target) and "/" not in target:
+                              os.symlink(target, dest)
+                          else:
+                              real_src = item.resolve()
+                              if real_src.is_file():
+                                  shutil.copy2(real_src, dest)
+                      else:
+                          shutil.copy2(item, dest)
+                      copied_libs += 1
+          print(f"Bundled {copied_libs} Android shared libraries into lib/")
+
+          # 7. Strip desktop/dev bloat to keep archive lean
+          for subdir in ("man", "demo", "jmods", "include"):
+              p = stage / subdir
+              if p.exists():
+                  shutil.rmtree(p)
+          src_zip = stage / "lib" / "src.zip"
+          if src_zip.exists():
+              src_zip.unlink()
+
+          # 8. Sanitize symlinks (Tar-Slip safety for SaltOS RuntimePackageManager)
+          stage_resolved = stage.resolve()
+          for root, dirs, files in os.walk(stage, followlinks=False):
+              for name in dirs + files:
+                  full = Path(root) / name
+                  if full.is_symlink():
+                      raw_target = os.readlink(full)
+                      resolved_target = (full.parent / raw_target).resolve() if not os.path.isabs(raw_target) else Path(raw_target)
+                      stays_inside = False
+                      if not os.path.isabs(raw_target):
+                          try:
+                              resolved_target.relative_to(stage_resolved)
+                              stays_inside = resolved_target.exists()
+                          except ValueError:
+                              stays_inside = False
+                      if not stays_inside:
+                          alt = extracted / raw_target.lstrip("/") if os.path.isabs(raw_target) else (full.parent / raw_target)
+                          full.unlink()
+                          if alt.exists() and alt.is_file():
+                              shutil.copy2(alt.resolve(), full)
+                              print(f"Materialized external symlink: {full.relative_to(stage)}")
+                          else:
+                              print(f"Removed dangling external symlink: {full.relative_to(stage)} -> {raw_target}")
+
+          # 9. Patch RUNPATH on all ELF binaries and .so libraries with 16 KB page-size preservation
+          patched = 0
+          for path in stage.rglob("*"):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              with open(path, "rb") as f:
+                  if f.read(4) != b"\x7fELF":
+                      continue
+              rel_parts = path.relative_to(stage).parts
+              if rel_parts[0] == "bin":
+                  rpath = "$ORIGIN/../lib:$ORIGIN/../lib/server"
+              elif len(rel_parts) >= 2 and rel_parts[0] == "lib" and rel_parts[1] == "server":
+                  rpath = "$ORIGIN:$ORIGIN/.."
+              else:
+                  rpath = "$ORIGIN:$ORIGIN/..:$ORIGIN/server"
+              res = subprocess.run(
+                  ["patchelf", "--page-size", "16384", "--set-rpath", rpath, str(path)],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode == 0:
+                  patched += 1
+              else:
+                  print(f"patchelf note on {path.relative_to(stage)}: {res.stderr.strip()}")
+          print(f"Patched ELF RUNPATH on {patched} binaries/libraries.")
+          EOF
+
+      - name: Verify & Archive Runtime Tarball
+        env:
+          JDK_MAJOR: ${{ inputs.jdk_major }}
+        run: |
+          mkdir -p "$HOME/dist"
+          STAGE="$HOME/jdk${JDK_MAJOR}-work/jdk-stage"
+          test -f "$STAGE/lib/server/libjvm.so"
+
+          file "$STAGE/lib/server/libjvm.so"
+          readelf -d "$STAGE/lib/server/libjvm.so" | grep -E "NEEDED|RUNPATH|RPATH" || true
+          readelf -l "$STAGE/lib/server/libjvm.so" | grep -E "LOAD|0x4000" || true
+
+          ARCHIVE_NAME="saltos-jdk${JDK_MAJOR}-android-arm64-v8a.tar.xz"
+          tar -cJf "$HOME/dist/${ARCHIVE_NAME}" -C "$STAGE" .
+          (cd "$HOME/dist" && sha256sum "${ARCHIVE_NAME}" > SHA256SUMS.txt)
+          cat "$HOME/dist/SHA256SUMS.txt"
+          ls -lh "$HOME/dist/${ARCHIVE_NAME}"
+
+      - name: Upload Runtime Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saltos-jdk${{ inputs.jdk_major }}-android-arm64-v8a
+          path: |
+            ~/dist/saltos-jdk*.tar.xz
+            ~/dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          JDK_MAJOR: ${{ inputs.jdk_major }}
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          ARCHIVE="$HOME/dist/saltos-jdk${JDK_MAJOR}-android-arm64-v8a.tar.xz"
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              --repo "$GH_REPO" \
+              "$ARCHIVE" \
+              "$HOME/dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              --repo "$GH_REPO" \
+              "$ARCHIVE" \
+              "$HOME/dist/SHA256SUMS.txt" \
+              --title "SaltOS Android OpenJDK ${JDK_MAJOR} Runtime (arm64-v8a)" \
+              --notes "Standalone Android arm64-v8a OpenJDK ${JDK_MAJOR} runtime (16 KB ELF aligned, self-contained RUNPATH) for SaltOS Launcher. Import via Runtimes -> File or URL."
+          fi
