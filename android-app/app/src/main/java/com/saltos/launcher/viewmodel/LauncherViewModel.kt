@@ -501,6 +501,49 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun importLocalRuntime(
+        archiveFile: File,
+        originalFileName: String,
+        deleteSourceAfterImport: Boolean = true
+    ) {
+        runtimeInstallJob?.cancel()
+        runtimeInstallJob = viewModelScope.launch {
+            try {
+                runtimeManager.installLocalRuntime(archiveFile, originalFileName)
+                    .catch { err ->
+                        if (err is CancellationException) {
+                            _uiState.update { it.copy(runtimeInstallProgress = RuntimeInstallProgress.Idle) }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    runtimeInstallProgress = RuntimeInstallProgress.Failed(
+                                        err.message ?: err::class.java.simpleName
+                                    )
+                                )
+                            }
+                            emitSnackbar("Runtime import failed: ${err.message}")
+                        }
+                    }
+                    .collect { progress ->
+                        _uiState.update { it.copy(runtimeInstallProgress = progress) }
+                        if (progress is RuntimeInstallProgress.Completed) {
+                            val updatedRuntimes = runtimeManager.listInstalledRuntimes()
+                            _uiState.update { it.copy(installedRuntimes = updatedRuntimes) }
+                            val selected = _uiState.value.selectedInstance
+                            if (selected != null && updatedRuntimes.none { it.id == selected.selectedRuntimeId }) {
+                                assignRuntimeToSelectedInstance(progress.runtime.id)
+                            }
+                            emitSnackbar("Imported runtime: ${progress.runtime.displayName}")
+                        }
+                    }
+            } finally {
+                if (deleteSourceAfterImport && archiveFile.exists()) {
+                    withContext(Dispatchers.IO) { archiveFile.delete() }
+                }
+            }
+        }
+    }
+
     fun cancelRuntimeInstall() {
         runtimeInstallJob?.cancel()
         runtimeInstallJob = null
@@ -747,7 +790,6 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
     fun signOut() {
         authJob?.cancel()
         authJob = null
-        clearPendingDeviceCode()
         viewModelScope.launch(Dispatchers.IO) {
             if (sessionFile.exists()) sessionFile.delete()
         }

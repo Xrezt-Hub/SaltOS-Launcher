@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Xrezt-Hub. All rights reserved.
-// Proprietary and confidential. Unauthorized copying or distribution is strictly prohibited.
+// Proprietary and confidential. Unauthorized copying, distribution, or
+// modification of this file, via any medium, is strictly prohibited.
 
 package com.saltos.launcher.plugins
 
@@ -79,7 +80,29 @@ class RendererPluginRegistry(
                 val stagingDir = File(pluginsRoot, ".staging-${UUID.randomUUID()}").apply { mkdirs() }
                 try {
                     extractZipSafely(bundleStream, stagingDir)
-                    val manifestFile = File(stagingDir, BUNDLE_MANIFEST_FILE)
+                    var effectiveRoot = stagingDir
+
+                    // Auto-unwrap GitHub Actions artifact wrapper (.zip containing a single inner .zip)
+                    if (!File(effectiveRoot, BUNDLE_MANIFEST_FILE).isFile) {
+                        val children = effectiveRoot.listFiles()?.filterNot { it.name.startsWith(".") }.orEmpty()
+                        if (children.size == 1 && children[0].isFile && children[0].name.endsWith(".zip", ignoreCase = true)) {
+                            val nestedDir = File(stagingDir, ".nested-${UUID.randomUUID()}").apply { mkdirs() }
+                            children[0].inputStream().use { innerStream ->
+                                extractZipSafely(innerStream, nestedDir)
+                            }
+                            effectiveRoot = nestedDir
+                        }
+                    }
+
+                    // Auto-unwrap a single top-level directory if the archive wraps the bundle in a folder
+                    if (!File(effectiveRoot, BUNDLE_MANIFEST_FILE).isFile) {
+                        val children = effectiveRoot.listFiles()?.filterNot { it.name.startsWith(".") }.orEmpty()
+                        if (children.size == 1 && children[0].isDirectory && File(children[0], BUNDLE_MANIFEST_FILE).isFile) {
+                            effectiveRoot = children[0]
+                        }
+                    }
+
+                    val manifestFile = File(effectiveRoot, BUNDLE_MANIFEST_FILE)
                     if (!manifestFile.isFile) {
                         throw IOException("Plugin bundle is missing required $BUNDLE_MANIFEST_FILE")
                     }
@@ -91,7 +114,7 @@ class RendererPluginRegistry(
                     val finalDir = File(pluginsRoot, manifest.id)
                     mutex.withLock {
                         if (finalDir.exists()) finalDir.deleteRecursively()
-                        if (!stagingDir.renameTo(finalDir)) {
+                        if (!effectiveRoot.renameTo(finalDir)) {
                             throw IOException("Failed to move imported plugin bundle into ${finalDir.path}")
                         }
                     }

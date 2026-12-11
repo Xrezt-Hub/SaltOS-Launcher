@@ -193,6 +193,110 @@ class RuntimePackageManager(
     }.flowOn(Dispatchers.IO)
 
     /**
+     * Imports a user-selected local `.tar.gz` or `.tar.xz` JDK runtime archive,
+     * computing its SHA-256 digest locally, extracting atomically with Tar-Slip protection,
+     * and verifying `libjvm.so` is present before registering it.
+     */
+    fun installLocalRuntime(
+        archiveFile: File,
+        originalFileName: String
+    ): Flow<RuntimeInstallProgress> = flow {
+        val lower = originalFileName.lowercase()
+        val archiveFormat = when {
+            lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> RuntimeArchiveFormat.TAR_XZ
+            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> RuntimeArchiveFormat.TAR_GZ
+            else -> throw IOException("Unsupported runtime archive '$originalFileName'. Please select a .tar.gz or .tar.xz file.")
+        }
+
+        val javaVersion = when {
+            lower.contains("21") -> 21
+            lower.contains("17") -> 17
+            lower.contains("11") -> 11
+            lower.contains("8") -> 8
+            else -> 21
+        }
+        val abi = primaryAbi()
+        val runtimeId = "saltos.runtime.jre${javaVersion}.${abi}"
+        val displayName = "JDK $javaVersion ($abi)"
+
+        val sessionId = "${runtimeId}-${UUID.randomUUID()}"
+        val extractStagingDir = File(stagingRoot, "extract-$sessionId")
+        val finalInstallDir = File(runtimesRoot, runtimeId)
+
+        try {
+            // 1. Compute SHA-256 of the local archive
+            emit(RuntimeInstallProgress.Verifying)
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(archiveFile).use { fis ->
+                val buffer = ByteArray(IO_BUFFER_SIZE)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val n = fis.read(buffer)
+                    if (n <= 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            val computedSha = digest.digest().joinToString("") { "%02x".format(it) }
+
+            // 2. Streaming extraction into isolated staging directory
+            extractStagingDir.mkdirs()
+            val entryCount = extractTarballStreaming(
+                archiveFile = archiveFile,
+                format = archiveFormat,
+                destDir = extractStagingDir
+            ) { extracted ->
+                emit(RuntimeInstallProgress.Extracting(entriesExtracted = extracted))
+            }
+
+            if (entryCount == 0) {
+                throw IOException("Runtime archive '$originalFileName' contained no extractable entries.")
+            }
+
+            val normalizedRoot = unwrapSingleTopLevelDir(extractStagingDir)
+            val libJvmFile = findLibJvm(normalizedRoot)
+                ?: throw IOException("Extracted archive '$originalFileName' does not contain libjvm.so.")
+            val libJvmRelative = libJvmFile.relativeTo(normalizedRoot).path
+
+            // 3. Atomic swap into final app-private runtime directory
+            val installedRuntime = registryMutex.withLock {
+                if (finalInstallDir.exists()) {
+                    val backupDir = File(stagingRoot, "backup-$sessionId")
+                    if (!finalInstallDir.renameTo(backupDir)) {
+                        finalInstallDir.deleteRecursively()
+                    } else {
+                        backupDir.deleteRecursively()
+                    }
+                }
+
+                if (!normalizedRoot.renameTo(finalInstallDir)) {
+                    throw IOException("Atomic move failed from ${normalizedRoot.path} to ${finalInstallDir.path}")
+                }
+
+                val record = InstalledRuntime(
+                    id = runtimeId,
+                    displayName = displayName,
+                    javaVersion = javaVersion,
+                    arch = abi,
+                    sha256 = computedSha,
+                    installDirPath = finalInstallDir.canonicalPath,
+                    libJvmRelativePath = libJvmRelative,
+                    installedAtEpochMs = System.currentTimeMillis()
+                )
+                val current = readRegistryLocked().runtimes.filterNot { it.id == runtimeId }
+                writeRegistryLocked(RuntimeRegistryManifest(runtimes = current + record))
+                record
+            }
+
+            emit(RuntimeInstallProgress.Completed(installedRuntime))
+        } catch (t: Throwable) {
+            emit(RuntimeInstallProgress.Failed(t.message ?: t::class.java.simpleName))
+            throw t
+        } finally {
+            extractStagingDir.deleteRecursively()
+        }
+    }.flowOn(Dispatchers.IO)
+
+    /**
      * Removes an installed runtime atomically from the registry and disk.
      */
     suspend fun removeRuntime(runtimeId: String): Boolean = withContext(Dispatchers.IO) {
