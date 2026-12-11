@@ -93,7 +93,7 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         LauncherUiState(
             primaryAbi = runtimeManager.primaryAbi(),
             msaClientId = prefs.getString(KEY_MSA_CLIENT_ID, DEFAULT_MSA_CLIENT_ID)
-                ?.takeIf { it.isNotBlank() } ?: DEFAULT_MSA_CLIENT_ID,
+                ?.takeIf { it.isNotBlank() && it != PLACEHOLDER_MSA_CLIENT_ID } ?: DEFAULT_MSA_CLIENT_ID,
             defaultHeapMb = prefs.getInt(KEY_DEFAULT_HEAP_MB, 2048).coerceIn(1024, 8192),
             framePacingEnabled = prefs.getBoolean(KEY_FRAME_PACING, true),
             targetFps = prefs.getInt(KEY_TARGET_FPS, 60),
@@ -1055,7 +1055,8 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_TARGET_FPS = "target_fps"
         private const val KEY_OFFLINE_FALLBACK = "allow_offline_fallback"
 
-        const val DEFAULT_MSA_CLIENT_ID = "00000000-0000-0000-0000-000000000000"
+        const val DEFAULT_MSA_CLIENT_ID = "656b70b4-21c4-443c-807c-e06115b1221a"
+        private const val PLACEHOLDER_MSA_CLIENT_ID = "00000000-0000-0000-0000-000000000000"
     }
 }
 
