@@ -1,0 +1,78 @@
+# SaltOS Launcher — Phase 1 Code Review & License Audit Report
+
+**Product:** SaltOS Launcher (`com.saltos.launcher`)  
+**Owner:** Xrezt-Hub (100% Closed Source / Proprietary)  
+**Audit Date:** 2026-12-10  
+**Scope:** `core-native/`, `android-app/`, `mc-engine/`
+
+## 1. License & Branding Firewall Verdict: **PASS**
+
+### Clean-Room Branding Scan
+- Full repository substring and word-boundary scans across all 27 files in `core-native/`, `android-app/`, and `mc-engine/` returned **zero** references to third-party Minecraft launchers or bundled renderers in code, comments, strings, or documentation.
+- Updated `core-native/LICENSE_FIREWALL.md` to reference the aligned native artifact name `libsaltos_core.so`.
+
+### Dependency License Audit (100% Permissive Runtime Dependencies)
+
+| Module | Manifest | Runtime Dependencies | Licenses | Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| `core-native` | `core-native/Cargo.toml` | `jni`, `libc`, `log`, `parking_lot`, `thiserror`, `android_logger`, `ndk-sys` | `MIT OR Apache-2.0` | **PASS** |
+| `android-app` | `android-app/app/build.gradle.kts` | AndroidX / Jetpack Compose BOM, `kotlinx-coroutines-android`, `kotlinx-serialization-json`, `okhttp`, `commons-compress`, `tukaani:xz` | `Apache-2.0`, `0BSD / Public Domain` | **PASS** |
+| `mc-engine` | `mc-engine/build.gradle.kts` | `kotlinx-coroutines-core`, `kotlinx-serialization-json`, `okhttp` | `Apache-2.0` | **PASS** |
+
+> **Test-Only Note:** `junit:junit:4.13.2` (`EPL-1.0`) appears only under `testImplementation` in `android-app/app/build.gradle.kts` and `mc-engine/build.gradle.kts`. It is never packaged into the release APK. Zero GPL, LGPL, or AGPL dependencies exist anywhere in the workspace.
+
+## 2. Critical Bugs Found & Fixed
+
+### Blocker 1 — Native Library Name Mismatch (`UnsatisfiedLinkError`)
+- **Finding:** `core-native/Cargo.toml` built `libsaltos_core_native.so` (`[lib] name = "saltos_core_native"`), while `NativeBridge.kt` loaded `saltos_core` (`libsaltos_core.so`).
+- **Fix:** Aligned `core-native/Cargo.toml` (`[package]` and `[lib] name = "saltos_core"`) and `core-native/LICENSE_FIREWALL.md` on `saltos_core` / `libsaltos_core.so`.
+
+### Blocker 2 — Complete JNI Symbol & Signature Divergence (`UnsatisfiedLinkError`)
+- **Finding:** Every `external fun` in `NativeBridge.kt` (`initCore`, `loadRendererPlugin`, `launchJvm`, `onSurfaceChanged`, `pushInputEvent`, `shutdownCore`) failed to match the exported Rust symbols in `core-native/src/lib.rs` (`nativeInit`, `nativeLoadRendererPlugin`, `nativeLaunchJvm`, `nativeSetSurface`, `nativePush*`, etc.). Additionally, `lib.rs` threw Java exceptions on errors, which would have bypassed `NativeBridge.kt`'s `NativeStatus` return-code contract.
+- **Fix:** Aligned all 9 JNI entry points 1-to-1 across `core-native/src/lib.rs` and `NativeBridge.kt`, verified programmatically for exact symbol names and arity:
+  1. `initCore(configJson: String): Int`
+  2. `getCoreVersion(): String`
+  3. `getCoreAbiVersion(): Int`
+  4. `loadRendererPlugin(pluginPath: String, expectedAbiVersion: Int): Int`
+  5. `unloadRendererPlugin(): Int`
+  6. `launchJvm(libJvmPath: String, libraryPaths: Array<String>, jvmArgs: Array<String>, mainClass: String, gameArgs: Array<String>, workingDir: String): Int`
+  7. `onSurfaceChanged(surface: Surface?, width: Int, height: Int, dpi: Float): Int`
+  8. `pushInputEvent(eventType: Int, code: Int, x: Float, y: Float, action: Int, timestampNanos: Long): Int`
+  9. `shutdownCore(): Int`
+- Replaced exception-throwing JNI error handling with `jni_status_guard` returning deterministic `NativeStatus` codes (`0`, `-1`..`-8`, `-99`) while catching Rust panics at the FFI boundary.
+
+### Blocker 3 — Unwired `:mc-engine` Module & SDK/Plugin Mismatches
+- **Finding:** `:mc-engine` was absent from `android-app/settings.gradle.kts` and `android-app/app/build.gradle.kts`; `android-app/build.gradle.kts` lacked `com.android.library`; `mc-engine/build.gradle.kts` targeted `compileSdk = 35` / `minSdk = 26` with older coroutines/serialization versions (`1.9.0` / `1.7.3`) and referenced a missing `consumer-rules.pro`.
+- **Fix:**
+  - Added `id("com.android.library") version "8.9.1" apply false` to `android-app/build.gradle.kts`.
+  - Wired `:mc-engine` (`projectDir = file("../mc-engine")`) into `android-app/settings.gradle.kts` and `implementation(project(":mc-engine"))` into `android-app/app/build.gradle.kts`.
+  - Aligned `mc-engine/build.gradle.kts` to `compileSdk = 36`, `minSdk = 29`, `kotlinx-coroutines-core:1.10.1`, and `kotlinx-serialization-json:1.8.0`.
+  - Created `mc-engine/consumer-rules.pro` with `kotlinx.serialization` keep rules.
+
+### Blocker 4 — Rust `unsafe` & Systems Safety Bugs
+- **Data Race UB (`core-native/src/bridge_lwjgl.rs`):** `LockFreeRingBuffer` implemented `unsafe impl Sync` while exposing `push(&self)` and `pop(&self)` without producer/consumer serialization. Concurrent calls from Android UI and input threads would race on `write_idx` and `UnsafeCell` slots. Fixed by adding independent `producer_lock` and `consumer_lock` (`parking_lot::Mutex`) so producers never block consumers while eliminating multi-producer / multi-consumer UB.
+- **JNI Local Reference Leaks (`core-native/src/lib.rs`, `core-native/src/jvm_loader.rs`):** Loops in `jstring_array_to_vec` and `invoke_main_class` allocated JNI local references without releasing them, risking Android ART local reference table overflow on long Minecraft argument lists. Fixed with explicit `env.delete_local_ref(jstr)` per iteration.
+- **Null Pointer Dereference (`core-native/src/jvm_loader.rs`):** `DestroyJavaVM` dereferenced `(*(*raw_vm))` without checking `*raw_vm` (`JNIInvokeInterface_`) for null. Fixed with an explicit null check. Also added `working_dir` `chdir` support, `jint::try_from` bounds checks, and POSIX `dlerror()` clearing prior to `dlsym`.
+- **`ANativeWindow` Reference Leak (`core-native/src/lib.rs`, `core-native/src/bridge_lwjgl.rs`):** Invalid dimensions or plugin `attach_surface` failures could leak an acquired `ANativeWindow` reference. Fixed by validating dimensions before `ANativeWindow_fromSurface`, transferring ownership to `bridge_lwjgl`, and rolling back/releasing on failure.
+- **C-ABI Hardening (`core-native/src/plugin_abi.rs`):** Wrapped `host_log_bridge` in `panic::catch_unwind` to prevent unwinding across C FFI into external plugins, validated `SaltRendererInfoV1` `abi_version` and `struct_size` after `query_info`, and cleared `dlerror()` prior to `dlsym`.
+
+## 3. Android 10–17 Compliance Verification
+
+| Requirement | Location | Status |
+| :--- | :--- | :--- |
+| 16 KB ELF LOAD alignment (`max-page-size=16384`, `common-page-size=16384`) | `core-native/.cargo/config.toml` (`aarch64` & `x86_64`) | **PASS** |
+| Hardened ELF relocations (`-Wl,-z,relro`, `-Wl,-z,now`) | `core-native/.cargo/config.toml` | **PASS** |
+| 64-bit ABI filter (`arm64-v8a`, `x86_64`) | `android-app/app/build.gradle.kts` | **PASS** |
+| Uncompressed APK mmap native loading (`useLegacyPackaging = false`) | `android-app/app/build.gradle.kts` | **PASS** |
+| `android:extractNativeLibs="false"` | `android-app/app/src/main/AndroidManifest.xml` | **PASS** |
+| Dedicated `:game` process isolation (`android:process=":game"`) | `android-app/app/src/main/AndroidManifest.xml` | **PHASE 2 ACTION ITEM** |
+
+## 4. Remaining Phase 2 Risks & Action Items
+
+1. **Dedicated `:game` Process (`AndroidManifest.xml`):** `MainActivity` currently runs in the default UI process. Before launching a live JVM session, add a dedicated `GameActivity` (or `GameSessionService`) declared with `android:process=":game"` in `AndroidManifest.xml`. Because HotSpot (`libjvm.so`) stays resident for the lifetime of its host process and `configure_ld_library_path` mutates `LD_LIBRARY_PATH` via `setenv`, isolating the JVM inside `:game` is mandatory for clean restarts, crash containment, and thread-safe environment setup.
+2. **Real Toolchain CI Verification:** Neither `rustc`/`cargo-ndk` nor Gradle/Android SDK were installed in this audit sandbox. Run the following in CI on the first Phase 2 build:
+   - `cargo test` and `cargo deny check licenses` in `core-native/`
+   - `cargo ndk -t arm64-v8a -t x86_64 build --release` followed by `readelf -l libsaltos_core.so` to confirm `Align 0x4000`
+   - `./gradlew :app:assembleDebug :mc-engine:testDebugUnitTest` in `android-app/`
+3. **`CoreInitConfig` Parsing in `initCore`:** `lib.rs` currently logs the config JSON byte length; in Phase 2, parse `logLevel` and `targetFps` (e.g., via `serde_json` or lightweight parser) to configure dynamic log levels and frame pacing.
+4. **Full GLFW/LWJGL Java Shim & Input Routing:** `bridge_lwjgl.rs` currently handles key/char/mouse/scroll callbacks; Phase 2 must wire touch-to-virtual-input and gamepad-to-GLFW mapping plus the LWJGL 3 `org.lwjgl.glfw` native symbol shims.

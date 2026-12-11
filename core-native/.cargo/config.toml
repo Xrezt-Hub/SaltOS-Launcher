@@ -1,0 +1,27 @@
+# Copyright (c) 2026 Xrezt-Hub. All rights reserved.
+# Proprietary and confidential.
+#
+# Cargo target configuration for SaltOS Launcher (com.saltos.launcher).
+# Enforces mandatory 16 KB ELF LOAD segment alignment for Android 15-17 (API 35-37)
+# compatibility on 64-bit ABIs.
+#
+# Linker discovery:
+#   Use `cargo-ndk` or set:
+#     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=<NDK>/toolchains/llvm/prebuilt/<host>/bin/aarch64-linux-android29-clang
+#     CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=<NDK>/toolchains/llvm/prebuilt/<host>/bin/x86_64-linux-android29-clang
+
+[target.aarch64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+    "-C", "link-arg=-Wl,-z,relro",
+    "-C", "link-arg=-Wl,-z,now",
+]
+
+[target.x86_64-linux-android]
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+    "-C", "link-arg=-Wl,-z,relro",
+    "-C", "link-arg=-Wl,-z,now",
+]

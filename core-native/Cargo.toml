@@ -1,0 +1,43 @@
+# Copyright (c) 2026 Xrezt-Hub. All rights reserved.
+# Proprietary and confidential. Unauthorized copying, distribution, or
+# modification of this file, via any medium, is strictly prohibited.
+
+[package]
+name = "saltos_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.79"
+authors = ["Xrezt-Hub"]
+description = "Closed-source native Rust core for SaltOS Launcher (com.saltos.launcher)"
+license = "LicenseRef-Xrezt-Hub-Proprietary"
+publish = false
+
+[lib]
+name = "saltos_core"
+# cdylib produces libsaltos_core.so for Android JNI (matches NativeBridge.NATIVE_LIB_NAME);
+# rlib enables host-side unit and integration tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Strictly permissive crates (MIT / Apache-2.0). See LICENSE_FIREWALL.md.
+jni = { version = "0.21", default-features = false }
+libc = "0.2"
+log = "0.4"
+parking_lot = "0.12"
+thiserror = "2.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+ndk-sys = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release-debug]
+inherits = "release"
+strip = "none"
+debug = true
