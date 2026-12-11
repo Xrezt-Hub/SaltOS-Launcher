@@ -24,3 +24,5 @@ rootProject.name = "SaltOSLauncher"
 include(":app")
 include(":mc-engine")
 project(":mc-engine").projectDir = file("../mc-engine")
+include(":lwjgl-bridge")
+project(":lwjgl-bridge").projectDir = file("../lwjgl-bridge")

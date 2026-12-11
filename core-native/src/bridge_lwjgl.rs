@@ -2,22 +2,30 @@
 // Proprietary and confidential. Unauthorized copying, distribution, or
 // modification of this file, via any medium, is strictly prohibited.
 
-//! Clean-room LWJGL 3 / GLFW-compatible native Android bridge skeleton.
+//! Clean-room LWJGL 3 / GLFW-compatible native Android bridge.
 //!
 //! Responsibilities:
 //! - Manages `ANativeWindow` surface binding and lifecycle reference counting.
 //! - Coordinates EGL display / surface / context lifecycle hooks (delegating to
 //!   the active `SaltRendererPluginV1` when loaded, with a clean fallback hook).
 //! - Provides a thread-safe bounded ring buffer for low-latency touch, keyboard,
-//!   mouse, and gamepad input events between Android UI/input threads and the
-//!   game render/input thread without producer-consumer lock contention.
+//!   mouse, gamepad, and framebuffer resize events between Android UI/input
+//!   threads and the game render/input thread without producer-consumer lock
+//!   contention.
+//! - Drains queued events into either C callbacks or the Java
+//!   `com.saltos.lwjgl.SaltGlfwBridge$SaltInputListener` with zero JNI local ref
+//!   leaks.
 
 use std::cell::UnsafeCell;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use jni::objects::{JMethodID, JObject, JValue};
+use jni::signature::{Primitive, ReturnType};
+use jni::sys::{jint, jlong};
+use jni::JNIEnv;
 use parking_lot::Mutex;
 use thiserror::Error;
 
@@ -25,6 +33,18 @@ use crate::plugin_abi;
 
 /// Capacity of the global input event ring buffer (must be power of two).
 pub const INPUT_RING_CAPACITY: usize = 1024;
+
+/// GLFW-compatible input mode constants (mirrored in `SaltGlfwBridge.java`).
+pub const GLFW_CURSOR: i32 = 0x0003_3001;
+pub const GLFW_STICKY_KEYS: i32 = 0x0003_3002;
+pub const GLFW_STICKY_MOUSE_BUTTONS: i32 = 0x0003_3003;
+pub const GLFW_LOCK_KEY_MODS: i32 = 0x0003_3004;
+pub const GLFW_RAW_MOUSE_MOTION: i32 = 0x0003_3005;
+
+/// GLFW-compatible cursor mode values (mirrored in `SaltGlfwBridge.java`).
+pub const GLFW_CURSOR_NORMAL: i32 = 0x0003_4001;
+pub const GLFW_CURSOR_HIDDEN: i32 = 0x0003_4002;
+pub const GLFW_CURSOR_DISABLED: i32 = 0x0003_4003;
 
 /// Errors returned by the LWJGL/EGL Android bridge.
 #[derive(Debug, Error)]
@@ -82,7 +102,7 @@ impl TouchAction {
     }
 }
 
-/// Unified input event stored in the input ring buffer.
+/// Unified input and surface event stored in the input ring buffer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
     Key {
@@ -125,6 +145,10 @@ pub enum InputEvent {
         gamepad_id: u8,
         axis: u8,
         value: f32,
+    },
+    FramebufferResize {
+        width: u32,
+        height: u32,
     },
 }
 
@@ -280,6 +304,28 @@ impl Default for SurfaceBinding {
     }
 }
 
+/// Tracks GLFW-compatible window input modes set via `saltGlfwSetInputMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputModeState {
+    pub cursor_mode: i32,
+    pub sticky_keys: bool,
+    pub sticky_mouse_buttons: bool,
+    pub lock_key_mods: bool,
+    pub raw_mouse_motion: bool,
+}
+
+impl Default for InputModeState {
+    fn default() -> Self {
+        Self {
+            cursor_mode: GLFW_CURSOR_NORMAL,
+            sticky_keys: false,
+            sticky_mouse_buttons: false,
+            lock_key_mods: false,
+            raw_mouse_motion: false,
+        }
+    }
+}
+
 /// GLFW-compatible C callback signatures registered by the LWJGL Java layer.
 pub type KeyCallbackFn =
     unsafe extern "C" fn(window: usize, key: i32, scancode: i32, action: i32, mods: i32);
@@ -288,6 +334,7 @@ pub type CursorPosCallbackFn = unsafe extern "C" fn(window: usize, xpos: f64, yp
 pub type MouseButtonCallbackFn =
     unsafe extern "C" fn(window: usize, button: i32, action: i32, mods: i32);
 pub type ScrollCallbackFn = unsafe extern "C" fn(window: usize, xoffset: f64, yoffset: f64);
+pub type FramebufferSizeCallbackFn = unsafe extern "C" fn(window: usize, width: i32, height: i32);
 
 #[derive(Default, Clone, Copy)]
 struct CallbackTable {
@@ -296,6 +343,7 @@ struct CallbackTable {
     cursor_pos_cb: Option<CursorPosCallbackFn>,
     mouse_button_cb: Option<MouseButtonCallbackFn>,
     scroll_cb: Option<ScrollCallbackFn>,
+    framebuffer_size_cb: Option<FramebufferSizeCallbackFn>,
 }
 
 struct BridgeState {
@@ -303,6 +351,7 @@ struct BridgeState {
     window_handle: usize,
     surface: SurfaceBinding,
     egl: EglState,
+    input_modes: InputModeState,
     callbacks: CallbackTable,
 }
 
@@ -313,6 +362,7 @@ impl Default for BridgeState {
             window_handle: 0,
             surface: SurfaceBinding::default(),
             egl: EglState::default(),
+            input_modes: InputModeState::default(),
             callbacks: CallbackTable::default(),
         }
     }
@@ -337,12 +387,20 @@ static BRIDGE_STATE: Mutex<BridgeState> = Mutex::new(BridgeState {
         config: ptr::null_mut(),
         swap_interval: 1,
     },
+    input_modes: InputModeState {
+        cursor_mode: GLFW_CURSOR_NORMAL,
+        sticky_keys: false,
+        sticky_mouse_buttons: false,
+        lock_key_mods: false,
+        raw_mouse_motion: false,
+    },
     callbacks: CallbackTable {
         key_cb: None,
         char_cb: None,
         cursor_pos_cb: None,
         mouse_button_cb: None,
         scroll_cb: None,
+        framebuffer_size_cb: None,
     },
 });
 
@@ -376,30 +434,33 @@ pub fn attach_native_window(
         return Err(BridgeError::InvalidDimensions { width, height });
     }
 
-    let mut state = BRIDGE_STATE.lock();
-    release_window_locked(&mut state);
-
-    state.surface.native_window = native_window;
-    state.surface.width = width;
-    state.surface.height = height;
-    state.surface.dpi = if dpi.is_finite() && dpi > 0.0 {
-        dpi
-    } else {
-        160.0
-    };
-    state.surface.generation = state.surface.generation.wrapping_add(1);
-    state.egl.phase = EglLifecyclePhase::SurfaceBound;
-
-    if let Some(res) =
-        plugin_abi::with_active_renderer(|plugin| plugin.attach_surface(native_window, width, height))
     {
-        if let Err(err) = res {
-            release_window_locked(&mut state);
-            state.egl.phase = EglLifecyclePhase::DisplayInitialized;
-            return Err(BridgeError::RendererPluginFailed(err.to_string()));
+        let mut state = BRIDGE_STATE.lock();
+        release_window_locked(&mut state);
+
+        state.surface.native_window = native_window;
+        state.surface.width = width;
+        state.surface.height = height;
+        state.surface.dpi = if dpi.is_finite() && dpi > 0.0 {
+            dpi
+        } else {
+            160.0
+        };
+        state.surface.generation = state.surface.generation.wrapping_add(1);
+        state.egl.phase = EglLifecyclePhase::SurfaceBound;
+
+        if let Some(res) = plugin_abi::with_active_renderer(|plugin| {
+            plugin.attach_surface(native_window, width, height)
+        }) {
+            if let Err(err) = res {
+                release_window_locked(&mut state);
+                state.egl.phase = EglLifecyclePhase::DisplayInitialized;
+                return Err(BridgeError::RendererPluginFailed(err.to_string()));
+            }
         }
     }
 
+    let _ = push_input_event(InputEvent::FramebufferResize { width, height });
     Ok(())
 }
 
@@ -409,15 +470,20 @@ pub fn resize_native_window(width: u32, height: u32) -> Result<(), BridgeError> 
         return Err(BridgeError::InvalidDimensions { width, height });
     }
 
-    let mut state = BRIDGE_STATE.lock();
-    state.surface.width = width;
-    state.surface.height = height;
-
-    if let Some(res) = plugin_abi::with_active_renderer(|plugin| plugin.resize_surface(width, height))
     {
-        res.map_err(|e| BridgeError::RendererPluginFailed(e.to_string()))?;
+        let mut state = BRIDGE_STATE.lock();
+        state.surface.width = width;
+        state.surface.height = height;
+        state.surface.generation = state.surface.generation.wrapping_add(1);
+
+        if let Some(res) =
+            plugin_abi::with_active_renderer(|plugin| plugin.resize_surface(width, height))
+        {
+            res.map_err(|e| BridgeError::RendererPluginFailed(e.to_string()))?;
+        }
     }
 
+    let _ = push_input_event(InputEvent::FramebufferResize { width, height });
     Ok(())
 }
 
@@ -468,6 +534,263 @@ pub fn current_surface_dpi() -> f32 {
     state.surface.dpi
 }
 
+/// Returns the current active logical window handle (or `0` if none).
+pub fn current_window_handle() -> usize {
+    BRIDGE_STATE.lock().window_handle
+}
+
+/// Returns the current surface generation counter.
+pub fn current_surface_generation() -> u64 {
+    BRIDGE_STATE.lock().surface.generation
+}
+
+/// Resolves an OpenGL / OpenGL ES / EGL function pointer by UTF-8 name via
+/// the active `SaltRendererPluginV1` plugin. Returns null if unresolved or if
+/// `name` contains interior NUL bytes.
+pub fn get_proc_address_by_name(name: &str) -> *const c_void {
+    let Ok(c_name) = CString::new(name) else {
+        return ptr::null();
+    };
+    plugin_abi::with_active_renderer(|plugin| plugin.get_proc_address(c_name.as_c_str()))
+        .unwrap_or(ptr::null())
+}
+
+/// Drains all queued `InputEvent` items from the lock-free ring buffer and dispatches
+/// them synchronously into the Java `com.saltos.lwjgl.SaltGlfwBridge$SaltInputListener`.
+///
+/// Guarantees zero JNI local reference leaks:
+/// - Returns immediately with zero JNI calls if the ring buffer is empty.
+/// - Looks up `listener`'s `JClass` at most once per poll cycle and explicitly
+///   releases it via `delete_local_ref` before returning.
+/// - Invokes callbacks via `call_method_unchecked` with strictly primitive arguments
+///   and `void` return type, creating zero per-event local references.
+pub fn drain_events_to_jni_listener<'local>(
+    env: &mut JNIEnv<'local>,
+    window: jlong,
+    listener: &JObject<'local>,
+) -> Result<jint, jni::errors::Error> {
+    if listener.is_null() {
+        let mut drained: jint = 0;
+        while INPUT_RING.pop().is_some() {
+            drained = drained.saturating_add(1);
+        }
+        return Ok(drained);
+    }
+
+    let Some(first_event) = INPUT_RING.pop() else {
+        return Ok(0);
+    };
+
+    let effective_window: jlong = if window != 0 {
+        window
+    } else {
+        current_window_handle() as jlong
+    };
+
+    let listener_class = env.get_object_class(listener)?;
+    let mut on_key_id: Option<JMethodID> = None;
+    let mut on_char_id: Option<JMethodID> = None;
+    let mut on_cursor_pos_id: Option<JMethodID> = None;
+    let mut on_mouse_button_id: Option<JMethodID> = None;
+    let mut on_scroll_id: Option<JMethodID> = None;
+    let mut on_fb_size_id: Option<JMethodID> = None;
+
+    let dispatch_result: Result<jint, jni::errors::Error> = (|| {
+        let mut dispatched: jint = 0;
+        let mut processed: usize = 0;
+        let mut next_event = Some(first_event);
+
+        while let Some(event) = next_event {
+            processed += 1;
+            match event {
+                InputEvent::Key {
+                    key_code,
+                    scan_code,
+                    action,
+                    mods,
+                } => {
+                    let mid = match on_key_id {
+                        Some(id) => id,
+                        None => {
+                            let id = env.get_method_id(&listener_class, "onKey", "(JIIII)V")?;
+                            on_key_id = Some(id);
+                            id
+                        }
+                    };
+                    let args = [
+                        JValue::Long(effective_window).as_jni(),
+                        JValue::Int(key_code).as_jni(),
+                        JValue::Int(scan_code).as_jni(),
+                        JValue::Int(action as i32).as_jni(),
+                        JValue::Int(mods as i32).as_jni(),
+                    ];
+                    // SAFETY: `mid` was resolved on `listener`'s class with signature `(JIIII)V`.
+                    unsafe {
+                        env.call_method_unchecked(
+                            listener,
+                            mid,
+                            ReturnType::Primitive(Primitive::Void),
+                            &args,
+                        )?;
+                    }
+                    dispatched = dispatched.saturating_add(1);
+                }
+                InputEvent::Char { codepoint } => {
+                    let mid = match on_char_id {
+                        Some(id) => id,
+                        None => {
+                            let id = env.get_method_id(&listener_class, "onChar", "(JI)V")?;
+                            on_char_id = Some(id);
+                            id
+                        }
+                    };
+                    let args = [
+                        JValue::Long(effective_window).as_jni(),
+                        JValue::Int(codepoint as i32).as_jni(),
+                    ];
+                    // SAFETY: `mid` was resolved on `listener`'s class with signature `(JI)V`.
+                    unsafe {
+                        env.call_method_unchecked(
+                            listener,
+                            mid,
+                            ReturnType::Primitive(Primitive::Void),
+                            &args,
+                        )?;
+                    }
+                    dispatched = dispatched.saturating_add(1);
+                }
+                InputEvent::MouseMove { x, y, .. } => {
+                    let mid = match on_cursor_pos_id {
+                        Some(id) => id,
+                        None => {
+                            let id =
+                                env.get_method_id(&listener_class, "onCursorPos", "(JDD)V")?;
+                            on_cursor_pos_id = Some(id);
+                            id
+                        }
+                    };
+                    let args = [
+                        JValue::Long(effective_window).as_jni(),
+                        JValue::Double(x).as_jni(),
+                        JValue::Double(y).as_jni(),
+                    ];
+                    // SAFETY: `mid` was resolved on `listener`'s class with signature `(JDD)V`.
+                    unsafe {
+                        env.call_method_unchecked(
+                            listener,
+                            mid,
+                            ReturnType::Primitive(Primitive::Void),
+                            &args,
+                        )?;
+                    }
+                    dispatched = dispatched.saturating_add(1);
+                }
+                InputEvent::MouseButton {
+                    button,
+                    action,
+                    mods,
+                } => {
+                    let mid = match on_mouse_button_id {
+                        Some(id) => id,
+                        None => {
+                            let id =
+                                env.get_method_id(&listener_class, "onMouseButton", "(JIII)V")?;
+                            on_mouse_button_id = Some(id);
+                            id
+                        }
+                    };
+                    let args = [
+                        JValue::Long(effective_window).as_jni(),
+                        JValue::Int(button).as_jni(),
+                        JValue::Int(action as i32).as_jni(),
+                        JValue::Int(mods as i32).as_jni(),
+                    ];
+                    // SAFETY: `mid` was resolved on `listener`'s class with signature `(JIII)V`.
+                    unsafe {
+                        env.call_method_unchecked(
+                            listener,
+                            mid,
+                            ReturnType::Primitive(Primitive::Void),
+                            &args,
+                        )?;
+                    }
+                    dispatched = dispatched.saturating_add(1);
+                }
+                InputEvent::MouseScroll { x_offset, y_offset } => {
+                    let mid = match on_scroll_id {
+                        Some(id) => id,
+                        None => {
+                            let id = env.get_method_id(&listener_class, "onScroll", "(JDD)V")?;
+                            on_scroll_id = Some(id);
+                            id
+                        }
+                    };
+                    let args = [
+                        JValue::Long(effective_window).as_jni(),
+                        JValue::Double(x_offset).as_jni(),
+                        JValue::Double(y_offset).as_jni(),
+                    ];
+                    // SAFETY: `mid` was resolved on `listener`'s class with signature `(JDD)V`.
+                    unsafe {
+                        env.call_method_unchecked(
+                            listener,
+                            mid,
+                            ReturnType::Primitive(Primitive::Void),
+                            &args,
+                        )?;
+                    }
+                    dispatched = dispatched.saturating_add(1);
+                }
+                InputEvent::FramebufferResize { width, height } => {
+                    let mid = match on_fb_size_id {
+                        Some(id) => id,
+                        None => {
+                            let id = env.get_method_id(
+                                &listener_class,
+                                "onFramebufferSize",
+                                "(JII)V",
+                            )?;
+                            on_fb_size_id = Some(id);
+                            id
+                        }
+                    };
+                    let args = [
+                        JValue::Long(effective_window).as_jni(),
+                        JValue::Int(width.min(i32::MAX as u32) as i32).as_jni(),
+                        JValue::Int(height.min(i32::MAX as u32) as i32).as_jni(),
+                    ];
+                    // SAFETY: `mid` was resolved on `listener`'s class with signature `(JII)V`.
+                    unsafe {
+                        env.call_method_unchecked(
+                            listener,
+                            mid,
+                            ReturnType::Primitive(Primitive::Void),
+                            &args,
+                        )?;
+                    }
+                    dispatched = dispatched.saturating_add(1);
+                }
+                InputEvent::Touch { .. }
+                | InputEvent::GamepadButton { .. }
+                | InputEvent::GamepadAxis { .. } => {
+                    // Touch and gamepad events are consumed by the SaltOS overlay/controller
+                    // translator or mapped into virtual cursor/key events upstream.
+                }
+            }
+            if processed >= INPUT_RING_CAPACITY {
+                break;
+            }
+            next_event = INPUT_RING.pop();
+        }
+
+        Ok(dispatched)
+    })();
+
+    // Always release the single JClass local reference before returning to ART/JVM.
+    let _ = env.delete_local_ref(listener_class);
+    dispatch_result
+}
+
 // ---------------------------------------------------------------------------
 // Clean-room LWJGL 3 / GLFW-compatible C-ABI exports
 // ---------------------------------------------------------------------------
@@ -490,6 +813,7 @@ pub extern "C" fn salt_glfw_terminate() {
     }
     release_window_locked(&mut state);
     state.egl = EglState::default();
+    state.input_modes = InputModeState::default();
     state.callbacks = CallbackTable::default();
     state.window_handle = 0;
     state.initialized = false;
@@ -583,6 +907,41 @@ pub unsafe extern "C" fn salt_glfw_get_framebuffer_size(
 }
 
 #[no_mangle]
+pub extern "C" fn salt_glfw_set_input_mode(_window: usize, mode: i32, value: i32) {
+    let mut state = BRIDGE_STATE.lock();
+    match mode {
+        GLFW_CURSOR => {
+            if matches!(
+                value,
+                GLFW_CURSOR_NORMAL | GLFW_CURSOR_HIDDEN | GLFW_CURSOR_DISABLED
+            ) {
+                state.input_modes.cursor_mode = value;
+            }
+        }
+        GLFW_STICKY_KEYS => state.input_modes.sticky_keys = value != 0,
+        GLFW_STICKY_MOUSE_BUTTONS => state.input_modes.sticky_mouse_buttons = value != 0,
+        GLFW_LOCK_KEY_MODS => state.input_modes.lock_key_mods = value != 0,
+        GLFW_RAW_MOUSE_MOTION => state.input_modes.raw_mouse_motion = value != 0,
+        _ => {
+            log::debug!("Ignoring unsupported GLFW input mode 0x{mode:08x} = {value}");
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn salt_glfw_get_input_mode(_window: usize, mode: i32) -> i32 {
+    let state = BRIDGE_STATE.lock();
+    match mode {
+        GLFW_CURSOR => state.input_modes.cursor_mode,
+        GLFW_STICKY_KEYS => i32::from(state.input_modes.sticky_keys),
+        GLFW_STICKY_MOUSE_BUTTONS => i32::from(state.input_modes.sticky_mouse_buttons),
+        GLFW_LOCK_KEY_MODS => i32::from(state.input_modes.lock_key_mods),
+        GLFW_RAW_MOUSE_MOTION => i32::from(state.input_modes.raw_mouse_motion),
+        _ => 0,
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn salt_glfw_get_proc_address(proc_name: *const c_char) -> *const c_void {
     if proc_name.is_null() {
         return ptr::null();
@@ -624,8 +983,16 @@ pub extern "C" fn salt_glfw_set_scroll_callback(_window: usize, cb: Option<Scrol
     BRIDGE_STATE.lock().callbacks.scroll_cb = cb;
 }
 
+#[no_mangle]
+pub extern "C" fn salt_glfw_set_framebuffer_size_callback(
+    _window: usize,
+    cb: Option<FramebufferSizeCallbackFn>,
+) {
+    BRIDGE_STATE.lock().callbacks.framebuffer_size_cb = cb;
+}
+
 /// Drains all queued input events from the ring buffer and dispatches
-/// them to the registered GLFW-compatible callbacks.
+/// them to the registered GLFW-compatible C callbacks.
 #[no_mangle]
 pub extern "C" fn salt_glfw_poll_events() {
     let (window, callbacks) = {
@@ -633,7 +1000,10 @@ pub extern "C" fn salt_glfw_poll_events() {
         (state.window_handle, state.callbacks)
     };
 
-    while let Some(event) = INPUT_RING.pop() {
+    for _ in 0..INPUT_RING_CAPACITY {
+        let Some(event) = INPUT_RING.pop() else {
+            break;
+        };
         match event {
             InputEvent::Key {
                 key_code,
@@ -674,6 +1044,18 @@ pub extern "C" fn salt_glfw_poll_events() {
                     unsafe { cb(window, x_offset, y_offset) };
                 }
             }
+            InputEvent::FramebufferResize { width, height } => {
+                if let Some(cb) = callbacks.framebuffer_size_cb {
+                    // SAFETY: Callback pointer was registered by the JVM/LWJGL bridge.
+                    unsafe {
+                        cb(
+                            window,
+                            width.min(i32::MAX as u32) as i32,
+                            height.min(i32::MAX as u32) as i32,
+                        )
+                    };
+                }
+            }
             InputEvent::Touch { .. }
             | InputEvent::GamepadButton { .. }
             | InputEvent::GamepadAxis { .. } => {
@@ -708,5 +1090,22 @@ mod tests {
         assert_eq!(ring.pop(), Some(60));
         assert_eq!(ring.pop(), Some(70));
         assert_eq!(ring.pop(), None);
+    }
+
+    #[test]
+    fn input_mode_updates_and_resets_cleanly() {
+        assert_eq!(salt_glfw_init(), 1);
+        let win = salt_glfw_create_window(1280, 720);
+        assert_ne!(win, 0);
+
+        salt_glfw_set_input_mode(win, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        assert_eq!(salt_glfw_get_input_mode(win, GLFW_CURSOR), GLFW_CURSOR_DISABLED);
+
+        salt_glfw_set_input_mode(win, GLFW_RAW_MOUSE_MOTION, 1);
+        assert_eq!(salt_glfw_get_input_mode(win, GLFW_RAW_MOUSE_MOTION), 1);
+
+        salt_glfw_terminate();
+        assert_eq!(salt_glfw_get_input_mode(win, GLFW_CURSOR), GLFW_CURSOR_NORMAL);
+        assert_eq!(salt_glfw_get_input_mode(win, GLFW_RAW_MOUSE_MOTION), 0);
     }
 }

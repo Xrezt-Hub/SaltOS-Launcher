@@ -4,9 +4,12 @@
 
 //! SaltOS Launcher (`com.saltos.launcher`) — Clean-Room Native Core (`libsaltos_core.so`).
 //!
-//! This crate provides the 1-to-1 JNI bridge (`com.saltos.launcher.nativebridge.NativeBridge`),
-//! SELinux-compliant in-process JVM loader, versioned C-ABI external renderer plugin host,
-//! and LWJGL 3 / GLFW-compatible Android surface, EGL, and bounded input bridge.
+//! This crate provides:
+//! - The 1-to-1 Android JNI bridge (`com.saltos.launcher.nativebridge.NativeBridge`),
+//! - The in-process game JVM GLFW/EGL JNI bridge (`com.saltos.lwjgl.SaltGlfwBridge`),
+//! - The SELinux-compliant in-process JVM loader,
+//! - The versioned C-ABI external renderer plugin host (`SaltRendererPluginV1`), and
+//! - The LWJGL 3 / GLFW-compatible Android surface, EGL, and bounded input bridge.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -19,8 +22,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use jni::objects::{JClass, JObject, JObjectArray, JString};
-use jni::sys::{jfloat, jint, jlong, jstring};
+use jni::objects::{JClass, JIntArray, JObject, JObjectArray, JString};
+use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 use crate::bridge_lwjgl::{self as bridge, InputEvent, KeyAction, TouchAction};
@@ -75,6 +78,30 @@ where
                 let _ = env.exception_clear();
             }
             STATUS_ERR_INTERNAL
+        }
+    }
+}
+
+/// Generic panic-and-exception guard for `com.saltos.lwjgl.SaltGlfwBridge` JNI entry points.
+fn jni_bridge_guard<T, F>(env: &mut JNIEnv, default: T, f: F) -> T
+where
+    F: FnOnce(&mut JNIEnv) -> Result<T, String>,
+{
+    match panic::catch_unwind(AssertUnwindSafe(|| f(env))) {
+        Ok(Ok(value)) => value,
+        Ok(Err(msg)) => {
+            log::error!("SaltOS LWJGL bridge JNI error: {msg}");
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            default
+        }
+        Err(_) => {
+            log::error!("SaltOS LWJGL bridge encountered an unexpected panic");
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            default
         }
     }
 }
@@ -439,5 +466,192 @@ pub extern "system" fn Java_com_saltos_launcher_nativebridge_NativeBridge_shutdo
         CORE_INITIALIZED.store(false, Ordering::Release);
         log::info!("SaltOS Core shut down cleanly");
         Ok(STATUS_OK)
+    })
+}
+
+// ===========================================================================
+// Clean-Room Game JVM LWJGL / GLFW JNI Bridge (`com.saltos.lwjgl.SaltGlfwBridge`)
+// ===========================================================================
+
+/// Java signature: `public static native boolean saltGlfwInit()`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwInit(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    jni_bridge_guard(&mut env, JNI_FALSE, |_| {
+        Ok(if bridge::salt_glfw_init() != 0 {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        })
+    })
+}
+
+/// Java signature: `public static native void saltGlfwTerminate()`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwTerminate(
+    mut env: JNIEnv,
+    _class: JClass,
+) {
+    jni_bridge_guard(&mut env, (), |_| {
+        bridge::salt_glfw_terminate();
+        Ok(())
+    });
+}
+
+/// Java signature: `public static native long saltGlfwCreateWindow(int width, int height, String title)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwCreateWindow(
+    mut env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+    title: JString,
+) -> jlong {
+    jni_bridge_guard(&mut env, 0, |env| {
+        if !title.is_null() {
+            if let Ok(java_title) = env.get_string(&title) {
+                let title_str: String = java_title.into();
+                log::debug!("saltGlfwCreateWindow({width}x{height}, title='{title_str}')");
+            }
+        }
+        Ok(bridge::salt_glfw_create_window(width, height) as jlong)
+    })
+}
+
+/// Java signature: `public static native void saltGlfwDestroyWindow(long window)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwDestroyWindow(
+    mut env: JNIEnv,
+    _class: JClass,
+    window: jlong,
+) {
+    jni_bridge_guard(&mut env, (), |_| {
+        bridge::salt_glfw_destroy_window(window as usize);
+        Ok(())
+    });
+}
+
+/// Java signature: `public static native boolean saltGlfwMakeContextCurrent(long window)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwMakeContextCurrent(
+    mut env: JNIEnv,
+    _class: JClass,
+    window: jlong,
+) -> jboolean {
+    jni_bridge_guard(&mut env, JNI_FALSE, |_| {
+        Ok(if bridge::salt_glfw_make_context_current(window as usize) != 0 {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        })
+    })
+}
+
+/// Java signature: `public static native boolean saltGlfwSwapBuffers(long window)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwSwapBuffers(
+    mut env: JNIEnv,
+    _class: JClass,
+    window: jlong,
+) -> jboolean {
+    jni_bridge_guard(&mut env, JNI_FALSE, |_| {
+        Ok(if bridge::salt_glfw_swap_buffers(window as usize) != 0 {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        })
+    })
+}
+
+/// Java signature: `public static native void saltGlfwSwapInterval(int interval)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwSwapInterval(
+    mut env: JNIEnv,
+    _class: JClass,
+    interval: jint,
+) {
+    jni_bridge_guard(&mut env, (), |_| {
+        bridge::salt_glfw_swap_interval(interval);
+        Ok(())
+    });
+}
+
+/// Java signature: `public static native void saltGlfwGetFramebufferSize(long window, int[] outSize)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwGetFramebufferSize(
+    mut env: JNIEnv,
+    _class: JClass,
+    _window: jlong,
+    out_size: JIntArray,
+) {
+    jni_bridge_guard(&mut env, (), |env| {
+        if out_size.is_null() {
+            return Ok(());
+        }
+        let len = env
+            .get_array_length(&out_size)
+            .map_err(|e| format!("Failed to read outSize length: {e}"))?;
+        if len < 2 {
+            return Err(format!("outSize array length {len} is less than 2"));
+        }
+        let (w, h) = bridge::current_framebuffer_size();
+        let dims: [jint; 2] = [
+            w.min(i32::MAX as u32) as jint,
+            h.min(i32::MAX as u32) as jint,
+        ];
+        env.set_int_array_region(&out_size, 0, &dims)
+            .map_err(|e| format!("Failed to write framebuffer dimensions: {e}"))?;
+        Ok(())
+    });
+}
+
+/// Java signature: `public static native void saltGlfwSetInputMode(long window, int mode, int value)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwSetInputMode(
+    mut env: JNIEnv,
+    _class: JClass,
+    window: jlong,
+    mode: jint,
+    value: jint,
+) {
+    jni_bridge_guard(&mut env, (), |_| {
+        bridge::salt_glfw_set_input_mode(window as usize, mode, value);
+        Ok(())
+    });
+}
+
+/// Java signature: `public static native int saltGlfwPollEvents(long window, SaltInputListener listener)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwPollEvents(
+    mut env: JNIEnv,
+    _class: JClass,
+    window: jlong,
+    listener: JObject,
+) -> jint {
+    jni_bridge_guard(&mut env, 0, |env| {
+        bridge::drain_events_to_jni_listener(env, window, &listener)
+            .map_err(|e| format!("saltGlfwPollEvents dispatch failed: {e}"))
+    })
+}
+
+/// Java signature: `public static native long saltGetProcAddress(String procName)`
+#[no_mangle]
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGetProcAddress(
+    mut env: JNIEnv,
+    _class: JClass,
+    proc_name: JString,
+) -> jlong {
+    jni_bridge_guard(&mut env, 0, |env| {
+        if proc_name.is_null() {
+            return Ok(0);
+        }
+        let name: String = env
+            .get_string(&proc_name)
+            .map(|s| s.into())
+            .map_err(|e| format!("Failed to read procName string: {e}"))?;
+        let ptr = bridge::get_proc_address_by_name(&name);
+        Ok(ptr as usize as jlong)
     })
 }
