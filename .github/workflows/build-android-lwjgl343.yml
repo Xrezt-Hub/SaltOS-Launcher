@@ -1,0 +1,269 @@
+# Copyright (c) 2026 Xrezt-Hub. All rights reserved.
+# Proprietary and confidential. Unauthorized copying, distribution, or
+# modification of this file, via any medium, is strictly prohibited.
+#
+# Builds 16 KB ELF-aligned Android arm64-v8a Bionic LWJGL 3.4.3 native
+# libraries (BSD-3-Clause / MIT / FTL permissive) for MC 26.4 and publishes
+# saltos-lwjgl343-android-arm64-v8a.tar.xz to GitHub Releases.
+
+name: Build Android LWJGL 3.4.3 Natives (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lwjgl_version:
+        description: "Upstream LWJGL 3 tag (BSD-3-Clause)"
+        required: true
+        default: "3.4.3"
+      release_tag:
+        description: "GitHub Release tag for the native bundle"
+        required: true
+        default: "lwjgl-3.4.3-arm64-v8a"
+
+permissions:
+  contents: write
+
+jobs:
+  build-lwjgl-arm64:
+    name: Build LWJGL ${{ inputs.lwjgl_version }} (Android arm64-v8a, 16 KB ELF)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install host build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ant cmake ninja-build autoconf automake libtool pkg-config xz-utils
+
+      - name: Set up JDK 17 (for LWJGL Ant code generator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configure Android NDK toolchain
+        run: |
+          set -euo pipefail
+          echo "Using preinstalled NDK: ${ANDROID_NDK_ROOT}"
+          TOOLCHAIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64"
+          echo "TOOLCHAIN=${TOOLCHAIN}" >> "$GITHUB_ENV"
+          echo "CC=${TOOLCHAIN}/bin/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
+          echo "CXX=${TOOLCHAIN}/bin/aarch64-linux-android29-clang++" >> "$GITHUB_ENV"
+          echo "AR=${TOOLCHAIN}/bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "RANLIB=${TOOLCHAIN}/bin/llvm-ranlib" >> "$GITHUB_ENV"
+          echo "STRIP=${TOOLCHAIN}/bin/llvm-strip" >> "$GITHUB_ENV"
+
+      - name: Build static libffi (MIT) for aarch64-linux-android29
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/work/sysroot"
+          cd "$RUNNER_TEMP/work"
+          curl -fsSL -o libffi.tar.gz "https://github.com/libffi/libffi/releases/download/v3.4.7/libffi-3.4.7.tar.gz"
+          tar -xzf libffi.tar.gz
+          cd libffi-3.4.7
+          ./configure \
+            --host=aarch64-linux-android \
+            --prefix="$RUNNER_TEMP/work/sysroot" \
+            --enable-static \
+            --disable-shared \
+            --disable-docs \
+            CC="$CC" AR="$AR" RANLIB="$RANLIB" \
+            CFLAGS="-O3 -fPIC"
+          make -j"$(nproc)"
+          make install
+
+      - name: Build static FreeType (FTL) for aarch64-linux-android29
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          curl -fsSL -o freetype.tar.xz "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz"
+          tar -xf freetype.tar.xz
+          cmake -S freetype-2.13.3 -B freetype-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_ZLIB=TRUE \
+            -DFT_DISABLE_BZIP2=TRUE \
+            -DFT_DISABLE_PNG=TRUE \
+            -DFT_DISABLE_HARFBUZZ=TRUE \
+            -DFT_DISABLE_BROTLI=TRUE \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/work/sysroot"
+          cmake --build freetype-build -j"$(nproc)"
+          cmake --install freetype-build
+
+      - name: Clone LWJGL ${{ inputs.lwjgl_version }} and run Ant code generator
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          git clone --depth 1 --branch "${{ inputs.lwjgl_version }}" https://github.com/LWJGL/lwjgl3.git
+          cd lwjgl3
+          export ANT_OPTS="-Xmx4G"
+          export LWJGL_BUILD_TYPE="release/${{ inputs.lwjgl_version }}"
+          ant compile-templates generate
+
+      - name: Cross-compile LWJGL 3.4.3 Android arm64-v8a .so libraries (16 KB ELF)
+        run: |
+          set -euo pipefail
+          LWJGL="$RUNNER_TEMP/work/lwjgl3"
+          SYSROOT="$RUNNER_TEMP/work/sysroot"
+          OUT="$RUNNER_TEMP/work/out/arm64-v8a"
+          OBJ="$RUNNER_TEMP/work/obj"
+          mkdir -p "$OUT" "$OBJ"
+
+          COMMON_FLAGS=(
+            -O3 -fPIC -fvisibility=hidden
+            -DLWJGL_LINUX -DLWJGL_arm64
+            -I"${JAVA_HOME}/include"
+            -I"${JAVA_HOME}/include/linux"
+            -I"${LWJGL}/modules/lwjgl/core/src/main/c"
+            -I"${LWJGL}/modules/lwjgl/core/src/main/c/linux"
+            -I"${SYSROOT}/include"
+            -Wno-unused-parameter -Wno-pointer-sign -Wno-incompatible-pointer-types
+          )
+          LINK_FLAGS=(
+            -shared -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1
+          )
+
+          compile_dir() {
+            local mod="$1"
+            shift
+            local mod_obj="${OBJ}/${mod}"
+            mkdir -p "$mod_obj"
+            for src in "$@"; do
+              [ -f "$src" ] || continue
+              local base
+              base="$(echo "$src" | sed 's|[^a-zA-Z0-9._-]|_|g')"
+              "$CC" "${COMMON_FLAGS[@]}" ${EXTRA_CFLAGS:-} -c "$src" -o "${mod_obj}/${base}.o"
+            done
+          }
+
+          # 1. liblwjgl.so (core + libffi + Android API 29-compatible POSIX bindings)
+          CORE_SRCS=()
+          while IFS= read -r f; do CORE_SRCS+=("$f"); done < <(
+            find \
+              "${LWJGL}/modules/lwjgl/core/src/main/c" \
+              "${LWJGL}/modules/lwjgl/core/src/generated/c" \
+              -name '*.c' \
+              ! -path '*/windows/*' \
+              ! -path '*/macos/*' \
+              ! -path '*/freebsd/*' \
+              ! -path '*/liburing/*' \
+              ! -name '*X11*' \
+              ! -name '*Xlib*' \
+              ! -name '*Visual*' \
+              ! -name '*UIO*' \
+              | sort
+          )
+          EXTRA_CFLAGS="-I${LWJGL}/modules/lwjgl/core/src/main/c/libffi"
+          compile_dir core "${CORE_SRCS[@]}"
+          "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl.so \
+            "${OBJ}/core"/*.o "${SYSROOT}/lib/libffi.a" \
+            -ldl -llog -lm \
+            -o "${OUT}/liblwjgl.so"
+
+          # 2. liblwjgl_opengl.so
+          OPENGL_SRCS=()
+          while IFS= read -r f; do OPENGL_SRCS+=("$f"); done < <(
+            find \
+              "${LWJGL}/modules/lwjgl/opengl/src/main/c" \
+              "${LWJGL}/modules/lwjgl/opengl/src/generated/c" \
+              -name '*.c' \
+              ! -path '*/windows/*' \
+              ! -path '*/macos/*' \
+              ! -name '*GLX*' \
+              ! -name '*WGL*' \
+              ! -name '*CGL*' \
+              2>/dev/null | sort
+          )
+          EXTRA_CFLAGS="-I${LWJGL}/modules/lwjgl/opengl/src/main/c"
+          compile_dir opengl "${OPENGL_SRCS[@]}"
+          "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl_opengl.so \
+            "${OBJ}/opengl"/*.o \
+            -ldl -llog \
+            -o "${OUT}/liblwjgl_opengl.so"
+
+          # 3. liblwjgl_stb.so
+          STB_SRCS=()
+          while IFS= read -r f; do STB_SRCS+=("$f"); done < <(
+            find \
+              "${LWJGL}/modules/lwjgl/stb/src/main/c" \
+              "${LWJGL}/modules/lwjgl/stb/src/generated/c" \
+              -name '*.c' 2>/dev/null | sort
+          )
+          EXTRA_CFLAGS="-I${LWJGL}/modules/lwjgl/stb/src/main/c"
+          compile_dir stb "${STB_SRCS[@]}"
+          "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl_stb.so \
+            "${OBJ}/stb"/*.o \
+            -lm -llog \
+            -o "${OUT}/liblwjgl_stb.so"
+
+          # 4. liblwjgl_freetype.so
+          FT_SRCS=()
+          while IFS= read -r f; do FT_SRCS+=("$f"); done < <(
+            find \
+              "${LWJGL}/modules/lwjgl/freetype/src/main/c" \
+              "${LWJGL}/modules/lwjgl/freetype/src/generated/c" \
+              -name '*.c' 2>/dev/null | sort
+          )
+          EXTRA_CFLAGS="-I${SYSROOT}/include/freetype2 -I${LWJGL}/modules/lwjgl/freetype/src/main/c"
+          compile_dir freetype "${FT_SRCS[@]}"
+          "$CC" "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl_freetype.so \
+            "${OBJ}/freetype"/*.o "${SYSROOT}/lib/libfreetype.a" \
+            -lm -llog \
+            -o "${OUT}/liblwjgl_freetype.so"
+
+          # 5. liblwjgl_tinyfd.so (minimal no-op JNI shared library for Android)
+          cat > "$RUNNER_TEMP/work/tinyfd_stub.c" << 'EOF'
+          #include <jni.h>
+          JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+              (void)vm; (void)reserved;
+              return JNI_VERSION_1_6;
+          }
+          EOF
+          "$CC" -O3 -fPIC "${LINK_FLAGS[@]}" -Wl,-soname,liblwjgl_tinyfd.so \
+            -I"${JAVA_HOME}/include" -I"${JAVA_HOME}/include/linux" \
+            "$RUNNER_TEMP/work/tinyfd_stub.c" -o "${OUT}/liblwjgl_tinyfd.so"
+
+          # Strip and verify 16 KB (0x4000) ELF alignment on every library
+          for so in "${OUT}"/*.so; do
+            "$STRIP" --strip-unneeded "$so"
+            echo "=== Checking 16 KB alignment: $(basename "$so") ==="
+            bad_align=$(readelf -lW "$so" | awk '$1 == "LOAD" && $NF !~ /^0x0*4000$/ { print $0 }')
+            if [ -n "$bad_align" ]; then
+              echo "::error::${so} is not 16 KB aligned:"
+              echo "$bad_align"
+              exit 1
+            fi
+          done
+          ls -lh "${OUT}"
+
+      - name: Package tarball and publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="saltos-lwjgl343-android-arm64-v8a.tar.xz"
+          tar -C "$RUNNER_TEMP/work/out/arm64-v8a" -cJf "$ARCHIVE" .
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          cat "${ARCHIVE}.sha256"
+
+          TAG="${{ inputs.release_tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARCHIVE" "${ARCHIVE}.sha256" --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" "$ARCHIVE" "${ARCHIVE}.sha256" \
+              --repo "${{ github.repository }}" \
+              --title "SaltOS Android LWJGL ${{ inputs.lwjgl_version }} Natives (arm64-v8a)" \
+              --notes "16 KB ELF-aligned Android Bionic arm64-v8a LWJGL ${{ inputs.lwjgl_version }} native libraries (BSD-3-Clause / MIT / FTL)."
+          fi
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: saltos-lwjgl343-android-arm64-v8a
+          path: |
+            saltos-lwjgl343-android-arm64-v8a.tar.xz
+            saltos-lwjgl343-android-arm64-v8a.tar.xz.sha256
+          retention-days: 30
