@@ -26,7 +26,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            autoconf automake build-essential cmake curl file git \
+            autoconf automake build-essential clang cmake curl file git lld \
             libasound2-dev libcups2-dev libfontconfig1-dev libfreetype6-dev \
             libx11-dev libxext-dev libxrandr-dev libxrender-dev libxt-dev libxtst-dev \
             openjdk-21-jdk pkg-config unzip xz-utils zip
@@ -40,7 +40,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$HOME/android-ndk/android-ndk-r27c" >> "$GITHUB_ENV"
           echo "NDK_TOOLCHAIN=$HOME/android-ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
 
-      - name: Build Android arm64-v8a FreeType & FFI Sysroot Dependencies
+      - name: Build Android arm64-v8a FreeType & Sysroot Dependencies
         run: |
           mkdir -p "$HOME/android-sysroot/include" "$HOME/android-sysroot/lib"
           export PATH="$NDK_TOOLCHAIN/bin:$PATH"
@@ -66,7 +66,11 @@ jobs:
           popd
           rm -rf /tmp/freetype-2.13.3 /tmp/freetype.tar.xz
 
-          # Minimal X11/CUPS stub headers so headless OpenJDK configure succeeds on Android
+          # Empty static stubs for libraries folded into Bionic libc on Android
+          llvm-ar rcs "$HOME/android-sysroot/lib/libpthread.a"
+          llvm-ar rcs "$HOME/android-sysroot/lib/librt.a"
+
+          # Minimal X11/CUPS/ALSA headers so headless OpenJDK configure succeeds on Android
           cp -r /usr/include/X11 "$HOME/android-sysroot/include/" || true
           cp -r /usr/include/cups "$HOME/android-sysroot/include/" || true
           cp -r /usr/include/alsa "$HOME/android-sysroot/include/" || true
@@ -91,6 +95,7 @@ jobs:
             --with-sysroot="$NDK_TOOLCHAIN/sysroot" \
             --with-toolchain-type=clang \
             --with-toolchain-path="$NDK_TOOLCHAIN/bin" \
+            --with-zlib=bundled \
             --with-freetype=system \
             --with-freetype-include="$ANDROID_SYSROOT/include/freetype2" \
             --with-freetype-lib="$ANDROID_SYSROOT/lib" \
@@ -105,6 +110,9 @@ jobs:
             --with-extra-cflags="-D__ANDROID__ -I$ANDROID_SYSROOT/include -O2" \
             --with-extra-cxxflags="-D__ANDROID__ -I$ANDROID_SYSROOT/include -O2" \
             --with-extra-ldflags="-Wl,-z,max-page-size=16384 -L$ANDROID_SYSROOT/lib -landroid -llog" \
+            BUILD_CC="/usr/bin/clang" \
+            BUILD_CXX="/usr/bin/clang++" \
+            BUILD_LD="/usr/bin/ld.lld" \
             CC="aarch64-linux-android29-clang" \
             CXX="aarch64-linux-android29-clang++" \
             AR="llvm-ar" \
