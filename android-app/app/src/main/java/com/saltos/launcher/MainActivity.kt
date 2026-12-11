@@ -68,6 +68,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val importRuntimeLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null || !::viewModel.isInitialized) return@registerForActivityResult
+        lifecycleScope.launch {
+            val copied = copyUriToTempRuntime(uri)
+            if (copied == null) {
+                Toast.makeText(this@MainActivity, "Unable to read selected JDK archive.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            viewModel.importLocalRuntime(copied.first, copied.second, deleteSourceAfterImport = true)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashRecorder()
@@ -106,6 +120,17 @@ class MainActivity : ComponentActivity() {
                 SaltTheme {
                     SaltLauncherApp(
                         viewModel = viewModel,
+                        onRequestImportRuntime = {
+                            importRuntimeLauncher.launch(
+                                arrayOf(
+                                    "application/x-xz",
+                                    "application/gzip",
+                                    "application/x-gzip",
+                                    "application/octet-stream",
+                                    "*/*"
+                                )
+                            )
+                        },
                         onRequestImportPlugin = {
                             importPluginLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
                         },
@@ -255,6 +280,22 @@ class MainActivity : ComponentActivity() {
                 }
             } ?: return@withContext null
             tempFile
+        }.getOrNull()
+    }
+
+    private suspend fun copyUriToTempRuntime(uri: Uri): Pair<File, String>? = withContext(Dispatchers.IO) {
+        val rawName = resolveDisplayName(uri) ?: "runtime_${System.currentTimeMillis()}.tar.xz"
+        val safeBase = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val stagingDir = File(cacheDir, "runtime_imports").apply { mkdirs() }
+        val tempFile = File(stagingDir, safeBase)
+
+        runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return@withContext null
+            tempFile to rawName
         }.getOrNull()
     }
 

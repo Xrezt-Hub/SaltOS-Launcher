@@ -153,6 +153,7 @@ enum class SaltDestination(
 @Composable
 fun SaltLauncherApp(
     viewModel: LauncherViewModel,
+    onRequestImportRuntime: () -> Unit,
     onRequestImportPlugin: () -> Unit,
     onRequestImportMod: () -> Unit,
     onStartGameActivity: (Intent) -> Unit
@@ -341,6 +342,7 @@ fun SaltLauncherApp(
             composable(SaltDestination.RUNTIMES.route) {
                 RuntimesAndPluginsScreen(
                     primaryAbi = uiState.primaryAbi,
+                    onImportRuntimeFile = onRequestImportRuntime,
                     selectedInstance = uiState.selectedInstance,
                     installedRuntimes = uiState.installedRuntimes,
                     runtimeInstallProgress = uiState.runtimeInstallProgress,
@@ -1311,6 +1313,7 @@ private fun ModloadersAndModsScreen(
 @Composable
 private fun RuntimesAndPluginsScreen(
     primaryAbi: String,
+    onImportRuntimeFile: () -> Unit,
     selectedInstance: InstanceConfig?,
     installedRuntimes: List<InstalledRuntime>,
     runtimeInstallProgress: RuntimeInstallProgress,
@@ -1353,19 +1356,40 @@ private fun RuntimesAndPluginsScreen(
                         color = SaltPalette.TextSecondary
                     )
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     IconButton(onClick = onRefresh) {
                         Icon(Icons.Outlined.Refresh, contentDescription = "Refresh")
                     }
                     OutlinedButton(
-        colors = ButtonDefaults.outlinedButtonColors(containerColor = SaltPalette.ActionWhite, contentColor = SaltPalette.ActionBlack),
-        border = BorderStroke(1.dp, SaltPalette.CardBorder),
-                        onClick = { showInstallRuntimeDialog = true },
-                        shape = RoundedCornerShape(6.dp)
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = SaltPalette.ActionWhite,
+                            contentColor = SaltPalette.ActionBlack
+                        ),
+                        border = BorderStroke(1.dp, SaltPalette.CardBorder),
+                        onClick = onImportRuntimeFile,
+                        shape = RoundedCornerShape(6.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Install")
+                        Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("File")
+                    }
+                    OutlinedButton(
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = SaltPalette.ActionWhite,
+                            contentColor = SaltPalette.ActionBlack
+                        ),
+                        border = BorderStroke(1.dp, SaltPalette.CardBorder),
+                        onClick = { showInstallRuntimeDialog = true },
+                        shape = RoundedCornerShape(6.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("URL")
                     }
                 }
             }
@@ -1700,6 +1724,20 @@ private fun InstallRuntimeDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Text("One-Tap Official Preset", style = MaterialTheme.typography.labelMedium, color = SaltPalette.SaltCyan)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = downloadUrl.contains("saltos-jdk21-android"),
+                        onClick = {
+                            runtimeId = "saltos.runtime.jre21.$primaryAbi"
+                            displayName = "SaltOS OpenJDK 21 ($primaryAbi)"
+                            javaVersion = 21
+                            archiveFormat = RuntimeArchiveFormat.TAR_XZ
+                            downloadUrl = "https://github.com/Xrezt-Hub/SaltOS-Launcher/releases/download/runtime-jdk21-android/saltos-jdk21-android-$primaryAbi.tar.xz"
+                        },
+                        label = { Text("SaltOS JDK 21 ($primaryAbi)") }
+                    )
+                }
                 OutlinedTextField(
                     value = runtimeId,
                     onValueChange = { runtimeId = it },
