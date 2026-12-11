@@ -3,7 +3,8 @@
 # modification of this file, via any medium, is strictly prohibited.
 #
 # Builds 16 KB ELF-aligned Android arm64-v8a Bionic LWJGL 3.4.3 native
-# libraries (BSD-3-Clause / MIT / FTL permissive) for MC 26.4 and publishes
+# libraries (BSD-3-Clause / MIT / FTL / Apache-2.0 permissive) for MC 26.4
+# including shaderc + SPIRV-Cross and publishes
 # saltos-lwjgl343-android-arm64-v8a.tar.xz to GitHub Releases.
 
 name: Build Android LWJGL 3.4.3 Natives (arm64-v8a)
@@ -32,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y ant cmake ninja-build autoconf automake libtool pkg-config xz-utils
+          sudo apt-get install -y ant cmake ninja-build autoconf automake libtool pkg-config xz-utils python3
 
       - name: Set up JDK 17 (for LWJGL Ant code generator)
         uses: actions/setup-java@v4
@@ -94,6 +95,56 @@ jobs:
           cmake --build freetype-build -j"$(nproc)"
           cmake --install freetype-build
           cp -L "$RUNNER_TEMP/work/sysroot/lib/libfreetype.so" "$RUNNER_TEMP/work/out/arm64-v8a/libfreetype.so"
+
+      - name: Build shared libspirv-cross.so (Apache-2.0, 16 KB ELF) for aarch64-linux-android29
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          git clone --depth 1 --branch vulkan-sdk-1.4.363.0 https://github.com/KhronosGroup/SPIRV-Cross.git
+          cmake -S SPIRV-Cross -B spvc-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DSPIRV_CROSS_SHARED=ON \
+            -DSPIRV_CROSS_STATIC=OFF \
+            -DSPIRV_CROSS_CLI=OFF \
+            -DSPIRV_CROSS_ENABLE_TESTS=OFF \
+            -DSPIRV_CROSS_ENABLE_C_API=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname,libspirv-cross.so"
+          cmake --build spvc-build --target spirv-cross-c-shared -j"$(nproc)"
+          SPVC_SO="$(find spvc-build -name 'libspirv-cross-c-shared.so' | head -n1)"
+          test -f "$SPVC_SO"
+          cp -L "$SPVC_SO" "$RUNNER_TEMP/work/out/arm64-v8a/libspirv-cross.so"
+
+      - name: Build shared libshaderc.so (Apache-2.0, 16 KB ELF) for aarch64-linux-android29
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/work"
+          git clone --depth 1 --branch v2026.5 https://github.com/google/shaderc.git
+          cd shaderc
+          python3 utils/git-sync-deps
+          cd "$RUNNER_TEMP/work"
+          cmake -S shaderc -B shaderc-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DSHADERC_SKIP_TESTS=ON \
+            -DSHADERC_SKIP_EXAMPLES=ON \
+            -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
+            -DENABLE_GLSLANG_BINARIES=OFF \
+            -DSPIRV_SKIP_EXECUTABLES=ON \
+            -DSPIRV_SKIP_TESTS=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname,libshaderc.so"
+          cmake --build shaderc-build --target shaderc_shared -j"$(nproc)"
+          SHADERC_SO="$(find shaderc-build -name 'libshaderc_shared.so' | head -n1)"
+          test -f "$SHADERC_SO"
+          cp -L "$SHADERC_SO" "$RUNNER_TEMP/work/out/arm64-v8a/libshaderc.so"
 
       - name: Clone LWJGL ${{ inputs.lwjgl_version }} and run Ant code generator
         run: |
@@ -244,10 +295,15 @@ jobs:
             -I"${JAVA_HOME}/include" -I"${JAVA_HOME}/include/linux" \
             "$RUNNER_TEMP/work/tinyfd_stub.c" -o "${OUT}/liblwjgl_tinyfd.so"
 
-          # Strip and verify 16 KB (0x4000 / 0x10000) ELF alignment on every library
+          # Strip and verify 16 KB (0x4000 / 0x10000) ELF alignment & no libc++_shared dependency
           for so in "${OUT}"/*.so; do
             "$STRIP" --strip-unneeded "$so"
-            echo "=== Checking 16 KB alignment: $(basename "$so") ==="
+            echo "=== Checking 16 KB alignment & NEEDED: $(basename "$so") ==="
+            readelf -d "$so" | grep NEEDED || true
+            if readelf -d "$so" | grep -q 'libc++_shared.so'; then
+              echo "::error::${so} depends on libc++_shared.so (must use c++_static)"
+              exit 1
+            fi
             bad_align=$(readelf -lW "$so" | awk '$1 == "LOAD" && $NF !~ /^0x0*(4000|8000|10000)$/ { print $0 }')
             if [ -n "$bad_align" ]; then
               echo "::error::${so} is not 16 KB aligned:"
@@ -274,7 +330,7 @@ jobs:
             gh release create "$TAG" "$ARCHIVE" "${ARCHIVE}.sha256" \
               --repo "${{ github.repository }}" \
               --title "SaltOS Android LWJGL ${{ inputs.lwjgl_version }} Natives (arm64-v8a)" \
-              --notes "16 KB ELF-aligned Android Bionic arm64-v8a LWJGL ${{ inputs.lwjgl_version }} native libraries (BSD-3-Clause / MIT / FTL)."
+              --notes "16 KB ELF-aligned Android Bionic arm64-v8a LWJGL ${{ inputs.lwjgl_version }} + shaderc + SPIRV-Cross native libraries."
           fi
 
       - name: Upload workflow artifact
