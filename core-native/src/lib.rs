@@ -59,9 +59,9 @@ static CORE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 ///
 /// Errors are logged via `log::error!` and returned as deterministic `NativeStatus`
 /// codes without leaving pending JNI exceptions that would bypass Kotlin status handling.
-fn jni_status_guard<F>(env: &mut JNIEnv, f: F) -> jint
+fn jni_status_guard<'local, F>(env: &mut JNIEnv<'local>, f: F) -> jint
 where
-    F: FnOnce(&mut JNIEnv) -> Result<jint, (jint, String)>,
+    F: FnOnce(&mut JNIEnv<'local>) -> Result<jint, (jint, String)>,
 {
     match panic::catch_unwind(AssertUnwindSafe(|| f(env))) {
         Ok(Ok(code)) => code,
@@ -83,9 +83,9 @@ where
 }
 
 /// Generic panic-and-exception guard for `com.saltos.lwjgl.SaltGlfwBridge` JNI entry points.
-fn jni_bridge_guard<T, F>(env: &mut JNIEnv, default: T, f: F) -> T
+fn jni_bridge_guard<'local, T, F>(env: &mut JNIEnv<'local>, default: T, f: F) -> T
 where
-    F: FnOnce(&mut JNIEnv) -> Result<T, String>,
+    F: FnOnce(&mut JNIEnv<'local>) -> Result<T, String>,
 {
     match panic::catch_unwind(AssertUnwindSafe(|| f(env))) {
         Ok(Ok(value)) => value,
@@ -362,7 +362,9 @@ pub extern "system" fn Java_com_saltos_launcher_nativebridge_NativeBridge_onSurf
             // SAFETY: `env.get_raw()` and `surface.as_raw()` are valid JNI pointers
             // for the duration of this call; `ANativeWindow_fromSurface` acquires a
             // native reference owned by `bridge_lwjgl` until `detach_native_window`.
-            let raw = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) };
+            let raw = unsafe {
+                ndk_sys::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast())
+            };
             if raw.is_null() {
                 return Err((
                     STATUS_ERR_SURFACE_ERROR,
@@ -624,11 +626,11 @@ pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwSetInputMode
 
 /// Java signature: `public static native int saltGlfwPollEvents(long window, SaltInputListener listener)`
 #[no_mangle]
-pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwPollEvents(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_com_saltos_lwjgl_SaltGlfwBridge_saltGlfwPollEvents<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
     window: jlong,
-    listener: JObject,
+    listener: JObject<'local>,
 ) -> jint {
     jni_bridge_guard(&mut env, 0, |env| {
         bridge::drain_events_to_jni_listener(env, window, &listener)
