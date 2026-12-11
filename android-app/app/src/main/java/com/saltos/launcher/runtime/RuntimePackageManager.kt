@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Xrezt-Hub. All rights reserved.
-// Proprietary and confidential. Unauthorized copying or distribution is strictly prohibited.
+// Proprietary and confidential. Unauthorized copying, distribution, or
+// modification of this file, via any medium, is strictly prohibited.
 
 package com.saltos.launcher.runtime
 
@@ -216,7 +217,7 @@ class RuntimePackageManager(
     // Internal Helpers
     // -------------------------------------------------------------------------
 
-    private suspend inline fun downloadAndHash(
+    private suspend fun downloadAndHash(
         url: String,
         targetFile: File,
         expectedSizeHint: Long,
@@ -261,7 +262,7 @@ class RuntimePackageManager(
         }
     }
 
-    private suspend inline fun extractTarballStreaming(
+    private suspend fun extractTarballStreaming(
         archiveFile: File,
         format: RuntimeArchiveFormat,
         destDir: File,

@@ -811,10 +811,11 @@ class LauncherViewModel(application: Application) : AndroidViewModel(application
                     _uiState.update {
                         it.copy(launchState = LaunchPhaseState.Preflight("Refreshing Microsoft session..."))
                     }
-                    activeSession = authManager.refreshSession(activeSession)
-                    persistSession(activeSession)
+                    val refreshed = authManager.refreshSession(activeSession)
+                    activeSession = refreshed
+                    persistSession(refreshed)
                     _uiState.update {
-                        it.copy(authState = AuthUiState.SignedIn(session = activeSession))
+                        it.copy(authState = AuthUiState.SignedIn(session = refreshed))
                     }
                 }
 
