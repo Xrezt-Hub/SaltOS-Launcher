@@ -1,0 +1,12 @@
+{
+  "id": "com.saltos.renderer.gles",
+  "displayName": "SaltOS Reference GLES 3.2",
+  "version": "1.0.0",
+  "abiVersion": 1,
+  "libraryName": "libsaltos_gles_plugin.so",
+  "supportedApis": [
+    "GLES 3.2",
+    "GLES 3.0",
+    "EGL"
+  ]
+}
