@@ -22,6 +22,8 @@ import androidx.activity.ComponentActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.saltos.launcher.game.hud.HudLayoutRepository
+import com.saltos.launcher.game.hud.TouchHudOverlay
 import com.saltos.launcher.nativebridge.CoreInitConfig
 import com.saltos.launcher.nativebridge.InputEventType
 import com.saltos.launcher.nativebridge.JvmLaunchRequest
@@ -34,8 +36,8 @@ import kotlin.math.abs
 import kotlin.system.exitProcess
 
 /**
- * Isolated `:game` process fullscreen activity hosting the native rendering surface and
- * in-process JVM game session for SaltOS Launcher.
+ * Isolated `:game` process fullscreen activity hosting the native rendering surface,
+ * customizable Neon [TouchHudOverlay], and in-process JVM game session for SaltOS Launcher.
  *
  * Lifecycle contract:
  * 1. Parses and validates [LaunchSpec] from the incoming [Intent].
@@ -44,14 +46,16 @@ import kotlin.system.exitProcess
  * 4. Binds, resizes, and detaches the Android [SurfaceView] surface (`NativeBridge.updateSurface` -> `onSurfaceChanged`).
  * 5. Launches the runtime-downloaded JDK in-process on a dedicated high-priority thread
  *    (`NativeBridge.startJvmSession` -> `launchJvm`).
- * 6. Forwards keyboard, captured mouse/pointer, touch, and gamepad input events to the native ring
- *    buffer (`NativeBridge.dispatchInput` -> `pushInputEvent`).
+ * 6. Forwards keyboard, captured mouse/pointer, multi-touch HUD, and gamepad input events to the
+ *    native ring buffer (`NativeBridge.dispatchInput` -> `pushInputEvent`).
  * 7. Tears down the native core (`NativeBridge.shutdown` -> `shutdownCore`) and terminates the
  *    isolated `:game` process cleanly via `exitProcess(0)` in [onDestroy].
  */
 class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapturedPointerListener {
 
     private lateinit var surfaceView: SurfaceView
+    private lateinit var touchHudOverlay: TouchHudOverlay
+    private lateinit var hudLayoutRepository: HudLayoutRepository
     private var launchSpec: LaunchSpec? = null
 
     private val coreReady = AtomicBoolean(false)
@@ -64,6 +68,56 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+    }
+
+    private val hudInputListener = object : TouchHudOverlay.HudInputListener {
+        override fun onKeyEvent(glfwKeyCode: Int, action: Int, timestampNanos: Long) {
+            if (!coreReady.get() || shuttingDown.get()) return
+            val status = NativeBridge.dispatchInput(
+                NativeInputEvent(
+                    type = InputEventType.KEY,
+                    code = glfwKeyCode,
+                    x = 0f,
+                    y = 0f,
+                    action = action,
+                    timestampNanos = timestampNanos
+                )
+            )
+            if (status == NativeStatus.ERR_INPUT_QUEUE_FULL) {
+                Log.w(TAG, "Native input queue full; dropped HUD key event $glfwKeyCode")
+            }
+        }
+
+        override fun onMouseButtonEvent(glfwButton: Int, action: Int, timestampNanos: Long) {
+            if (!coreReady.get() || shuttingDown.get()) return
+            val status = NativeBridge.dispatchInput(
+                NativeInputEvent(
+                    type = InputEventType.MOUSE_BUTTON,
+                    code = glfwButton,
+                    x = 0f,
+                    y = 0f,
+                    action = action,
+                    timestampNanos = timestampNanos
+                )
+            )
+            if (status == NativeStatus.ERR_INPUT_QUEUE_FULL) {
+                Log.w(TAG, "Native input queue full; dropped HUD mouse button $glfwButton")
+            }
+        }
+
+        override fun onMouseMoveDelta(dx: Float, dy: Float, timestampNanos: Long) {
+            if (!coreReady.get() || shuttingDown.get()) return
+            NativeBridge.dispatchInput(
+                NativeInputEvent(
+                    type = InputEventType.MOUSE_MOVE,
+                    code = 0,
+                    x = dx,
+                    y = dy,
+                    action = MotionEvent.ACTION_MOVE,
+                    timestampNanos = timestampNanos
+                )
+            )
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -86,6 +140,8 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
             return
         }
 
+        hudLayoutRepository = HudLayoutRepository(filesDir)
+
         surfaceView = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -99,16 +155,32 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
             setOnTouchListener { view, event -> handleTouchEvent(view, event) }
         }
 
+        touchHudOverlay = TouchHudOverlay(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            bind(hudLayoutRepository, hudInputListener)
+        }
+
         val rootContainer = FrameLayout(this).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             addView(surfaceView)
+            addView(touchHudOverlay)
         }
         setContentView(rootContainer)
         surfaceView.requestFocus()
         applyImmersiveFullscreen()
+    }
+
+    override fun onPause() {
+        if (::touchHudOverlay.isInitialized) {
+            touchHudOverlay.releaseAllInputs()
+        }
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -117,7 +189,19 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
             applyImmersiveFullscreen()
             if (::surfaceView.isInitialized) {
                 surfaceView.requestFocus()
+                if (::touchHudOverlay.isInitialized) {
+                    touchHudOverlay.setPointerCaptureActive(surfaceView.hasPointerCapture())
+                }
             }
+        } else if (::touchHudOverlay.isInitialized) {
+            touchHudOverlay.releaseAllInputs()
+        }
+    }
+
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        super.onPointerCaptureChanged(hasCapture)
+        if (::touchHudOverlay.isInitialized) {
+            touchHudOverlay.setPointerCaptureActive(hasCapture)
         }
     }
 
@@ -492,6 +576,10 @@ class GameActivity : ComponentActivity(), SurfaceHolder.Callback, View.OnCapture
 
     private fun performCleanShutdown() {
         if (!shuttingDown.compareAndSet(false, true)) return
+
+        if (::touchHudOverlay.isInitialized) {
+            touchHudOverlay.releaseAllInputs()
+        }
 
         if (::surfaceView.isInitialized) {
             if (surfaceView.hasPointerCapture()) {
