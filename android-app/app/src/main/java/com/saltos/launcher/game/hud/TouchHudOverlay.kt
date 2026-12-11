@@ -242,7 +242,7 @@ class TouchHudOverlay @JvmOverloads constructor(
      * Releases all currently pressed and toggled virtual keys/buttons so no stuck inputs remain.
      */
     fun releaseAllInputs() {
-        cancelLongPress()
+        cancelHudLongPress()
         val now = System.nanoTime()
 
         // Release all held non-toggleable buttons
@@ -500,7 +500,7 @@ class TouchHudOverlay @JvmOverloads constructor(
                             event.getY(lpIdx) - longPressStartY
                         )
                         if (dist > touchSlopPx) {
-                            cancelLongPress()
+                            cancelHudLongPress()
                         }
                     }
                 }
@@ -606,7 +606,7 @@ class TouchHudOverlay @JvmOverloads constructor(
             HudActionType.TOGGLE_HUD_VISIBILITY -> {
                 val wasLongPress = (pointerId == longPressPointerId && longPressTriggered)
                 if (pointerId == longPressPointerId) {
-                    cancelLongPress()
+                    cancelHudLongPress()
                 }
                 if (!wasLongPress) {
                     hudHidden = !hudHidden
@@ -798,7 +798,7 @@ class TouchHudOverlay @JvmOverloads constructor(
             lookPointerId = MotionEvent.INVALID_POINTER_ID
         }
         if (pointerToButton.isEmpty() && buttonHoldCounts.isEmpty()) return
-        cancelLongPress()
+        cancelHudLongPress()
         pointerToButton.clear()
         val remainingIds = buttonHoldCounts.keys.toList()
         buttonHoldCounts.clear()
@@ -867,7 +867,7 @@ class TouchHudOverlay @JvmOverloads constructor(
         )
     }
 
-    private fun cancelLongPress() {
+    private fun cancelHudLongPress() {
         longPressPointerId = MotionEvent.INVALID_POINTER_ID
         longPressTriggered = false
         mainHandler.removeCallbacks(longPressRunnable)
