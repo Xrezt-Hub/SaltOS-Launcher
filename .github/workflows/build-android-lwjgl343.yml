@@ -114,7 +114,7 @@ jobs:
           OBJ="$RUNNER_TEMP/work/obj"
           mkdir -p "$OUT" "$OBJ"
 
-          # Use LWJGL's bundled libffi 3.8.0 headers (ffi_call_plan) ahead of sysroot
+          # Use LWJGL's bundled libffi 3.8.0 headers ahead of sysroot
           COMMON_FLAGS=(
             -O3 -fPIC -fvisibility=hidden
             -DLWJGL_LINUX -DLWJGL_arm64
@@ -128,7 +128,7 @@ jobs:
             -Wno-unused-parameter -Wno-pointer-sign -Wno-incompatible-pointer-types
           )
           LINK_FLAGS=(
-            -shared -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1
+            -shared -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1 -Wl,--no-undefined
           )
 
           compile_list() {
@@ -144,10 +144,26 @@ jobs:
             done
           }
 
-          # Fallback implementation of libffi 3.8.0 ffi_call_plan API backed by libffi 3.4.7 ffi_call
-          cat > "$RUNNER_TEMP/work/ffi_call_plan_compat.c" << 'EOF'
+          # Fallback implementation of libffi 3.5+/3.8.0 APIs backed by libffi 3.4.7
+          cat > "$RUNNER_TEMP/work/ffi_compat.c" << 'EOF'
           #include <stdlib.h>
           #include "ffi.h"
+
+          const char *ffi_get_version(void) {
+              return FFI_VERSION_STRING;
+          }
+
+          unsigned long ffi_get_version_number(void) {
+              return FFI_VERSION_NUMBER;
+          }
+
+          unsigned int ffi_get_default_abi(void) {
+              return (unsigned int)FFI_DEFAULT_ABI;
+          }
+
+          size_t ffi_get_closure_size(void) {
+              return sizeof(ffi_closure);
+          }
 
           struct ffi_call_plan {
               ffi_cif *cif;
@@ -175,7 +191,7 @@ jobs:
           EOF
 
           # 1. liblwjgl.so (core + libffi + Android API 29-safe POSIX bindings)
-          CORE_SRCS=("$RUNNER_TEMP/work/ffi_call_plan_compat.c")
+          CORE_SRCS=("$RUNNER_TEMP/work/ffi_compat.c")
           while IFS= read -r f; do CORE_SRCS+=("$f"); done < <(
             find "${LWJGL}/modules/lwjgl/core/src/main/c" -maxdepth 1 -name '*.c' | sort
             find "${LWJGL}/modules/lwjgl/core/src/generated/c" -maxdepth 1 -name '*.c' | sort
