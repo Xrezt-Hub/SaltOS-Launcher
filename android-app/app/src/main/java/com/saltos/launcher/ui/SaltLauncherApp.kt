@@ -100,6 +100,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -2189,76 +2191,85 @@ private fun formatBytes(bytes: Long): String {
 
 @Composable
 private fun ArchCodeRainBackground(modifier: Modifier = Modifier) {
-    val textMeasurer = rememberTextMeasurer()
+    val textMeasurer = rememberTextMeasurer(cacheSize = 96)
+    val density = LocalDensity.current
+    val lineHeightPx = remember(density) { with(density) { 18.dp.toPx() } }
+
     val infiniteTransition = rememberInfiniteTransition(label = "arch_code_rain")
     val progress by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 14000, easing = LinearEasing),
+            animation = tween(durationMillis = 18000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "rain_scroll"
     )
 
     val codeLines = remember {
-        listOf(
-            "pacman -Syu",
-            "0x4000 ELF",
-            "dlopen(.so)",
-            "libjvm.so",
-            "eglSwapBuf",
-            "aarch64-v8a",
-            "JNI_OnLoad",
-            "0xDEAD_BEEF",
-            "archiso::1",
-            "chmod +x",
-            "sysctl -w",
-            "vulkan_1_3",
-            "gles3_init",
-            "mmap(PROT)",
-            "saltos@arch"
+        val seeds = listOf(
+            "pacman -Syu --noconfirm && mkinitcpio -P && sysctl -w vm.swappiness=10 && ",
+            "0x7f8a4c20 elf64_hdr e_machine=EM_AARCH64 p_align=0x4000 dlopen(libsaltos_core.so) ",
+            "saltos@arch:~/core-native$ cargo build --release --target aarch64-linux-android ",
+            "JNI_OnLoad(JavaVM*, 0x0) -> eglInitialize(dpy, 3, 2) -> glViewport(0, 0, w, h) ",
+            "mmap(NULL, 0x100000, PROT_READ|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) ",
+            "fvks9kfkekvslckakvkakkvskvkkskckkvkamvmmslckfkfckvskscmamvkakckckskckskdk ",
+            "0xdeadbeef 0xcafebabe 0x40001000 0x89abcdef archiso_pxe_http systemd-journald ",
+            "libjvm.so::JNI_CreateJavaVM(-Xms512m -Xmx2048m -XX:+UseG1GC) -> [OK] ",
+            "chmod +x /data/user/0/com.saltos.launcher/files/runtimes/jdk21/bin/java ",
+            "vulkan_1_3::vkCreateInstance(&createInfo, nullptr, &instance) == VK_SUCCESS ",
+            "skvkkskckkvkamvmmslckfkfckvskscmamvkakckckskckskdksksckskcksmcksfivkskkfk ",
+            "uname -a: Linux saltos-arch 6.12.1-arch1-1 #1 SMP PREEMPT_DYNAMIC aarch64 "
         )
+        List(48) { row ->
+            val a = seeds[row % seeds.size]
+            val b = seeds[(row * 5 + 3) % seeds.size]
+            val shift = (row * 7) % a.length
+            (a.substring(shift) + a.substring(0, shift) + b).take(96)
+        }
     }
-    val tailStyle = remember {
+
+    val dimStyle = remember {
         TextStyle(
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
-            color = Color(0xFF4B5563).copy(alpha = 0.28f)
+            color = Color(0xFF4B5563).copy(alpha = 0.24f)
         )
     }
-    val headStyle = remember {
+    val brightStyle = remember {
         TextStyle(
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            color = Color(0xFF9CA3AF).copy(alpha = 0.42f)
+            fontWeight = FontWeight.Medium,
+            color = Color(0xFF9CA3AF).copy(alpha = 0.34f)
         )
     }
 
     Canvas(modifier = modifier) {
-        val colCount = 4
-        val colWidth = size.width / colCount
-        val lineHeightPx = 34f
-        val totalSpan = size.height + lineHeightPx * codeLines.size
+        val totalSpan = codeLines.size * lineHeightPx
+        val scrollPx = progress * totalSpan
+        val scrolledRows = (scrollPx / lineHeightPx).toInt()
+        val subRowOffset = scrollPx % lineHeightPx
+        val visibleRows = (size.height / lineHeightPx).toInt() + 2
+        val maxW = size.width.toInt().coerceAtLeast(1)
 
-        for (col in 0 until colCount) {
-            val speed = 1f + (col % 3) * 0.35f
-            val x = col * colWidth + 14f
-            val baseOffset = ((progress * speed + col * 0.21f) % 1f) * totalSpan
-
-            for (row in codeLines.indices) {
-                val idx = (row + col * 3) % codeLines.size
-                val y = (baseOffset - row * lineHeightPx) % totalSpan - lineHeightPx * 2f
-                if (y < -lineHeightPx || y > size.height) continue
-                val style = if (row == 0) headStyle else tailStyle
-                drawText(
-                    textMeasurer = textMeasurer,
-                    text = codeLines[idx],
-                    topLeft = Offset(x, y),
-                    style = style
-                )
-            }
+        for (row in -1 until visibleRows) {
+            val y = row * lineHeightPx + subRowOffset
+            if (y < -lineHeightPx || y > size.height) continue
+            val lineIndex = ((row - scrolledRows) % codeLines.size + codeLines.size) % codeLines.size
+            val style = if (lineIndex % 7 == 0) brightStyle else dimStyle
+            val measured = textMeasurer.measure(
+                text = codeLines[lineIndex],
+                style = style,
+                softWrap = false,
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+                constraints = Constraints(maxWidth = maxW)
+            )
+            drawText(
+                textLayoutResult = measured,
+                topLeft = Offset(0f, y)
+            )
         }
     }
 }
