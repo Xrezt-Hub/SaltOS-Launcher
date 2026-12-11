@@ -119,3 +119,37 @@
 - **`AndroidManifest.xml`:** `com.saltos.launcher.game.GameActivity` is properly isolated in `android:process=":game"`, `android:exported="false"`, `android:launchMode="singleTask"`, and `android:screenOrientation="sensorLandscape"`.
 - **`GameActivity.kt` & `GameLaunchCoordinator.kt`:** All imports, types, fields, and method calls against `NativeBridge`, `RuntimePackageManager`, `RendererPluginRegistry`, `MicrosoftAuthManager`, `InstanceManager`, `MojangManifestClient`, and `ModloaderEngine` verified 1-to-1 with zero compile-time mismatches.
 - **Phase 3 Readiness:** Wire `saltos-lwjgl-bridge.jar` packaging/extraction into `GameLaunchCoordinator.assembleClasspath` (prepending it to the game JVM classpath) and execute the full GitHub Actions CI run (`cargo-deny`, `cargo-ndk` + 16 KB `readelf`, `:lwjgl-bridge:jar`, `:mc-engine:testDebugUnitTest`, `:app:assembleDebug`).
+---
+
+# Phase 3 Code Review & Audit Report
+
+**Audit Date:** 2026-12-11  
+**Scope:** Bridge & Build (`android-app/app/build.gradle.kts`, `SaltBridgeAssetStager.kt`, `GameLaunchCoordinator.kt`), UI & State (`LauncherViewModel.kt`, `SaltLauncherApp.kt`, `MainActivity.kt`), Touch HUD & Controls (`hud/ControlLayoutConfig.kt`, `hud/TouchHudOverlay.kt`, `GameActivity.kt`)
+
+## 1. Phase 3 License & Branding Firewall Verdict: **PASS**
+- Re-scanned all 41 files across the repository (`grep -rnEi` excluding `.git` and `REVIEW_REPORT.md` historical notes): **zero** mentions of third-party launchers or renderers anywhere in code, comments, strings, or build scripts.
+- Audited all dependencies in `android-app/app/build.gradle.kts` (added `lifecycle-runtime-compose:2.8.7`, `lifecycle-viewmodel-compose:2.8.7`, `material-icons-extended`): 100% Apache-2.0 / MIT / BSD / Public Domain runtime dependencies (EPL-1.0 `junit:4.13.2` remains strictly `testImplementation`), zero GPL/LGPL/AGPL.
+
+## 2. Cross-File Compile-Time & API Contract Verification: **PASS**
+- **`LauncherViewModel.kt`:** Extends `AndroidViewModel(application)` matching `MainActivity.kt`'s `ViewModelProvider.AndroidViewModelFactory`. All constructor arguments and method calls into `GameLaunchCoordinator`, `InstanceManager`, `ModsDirectoryManager`, `MojangManifestClient`, `ModloaderEngine`, `MicrosoftAuthManager`, `RuntimePackageManager`, and `RendererPluginRegistry` verified 1-to-1 with zero signature, property, or import mismatches.
+- **`SaltLauncherApp.kt` & `MainActivity.kt`:** All Compose Material3 (`2025.04.01` BOM), `material-icons-extended`, `navigation-compose:2.8.9`, and `collectAsStateWithLifecycle` (`lifecycle-runtime-compose:2.8.7`) imports and API calls match declared dependencies.
+- **Bridge Asset Pipeline (`app/build.gradle.kts` → `SaltBridgeAssetStager.kt` → `GameLaunchCoordinator.kt`):** Output path `generated/saltosBridgeAssets/bridge/saltos-lwjgl-bridge.jar` aligns 1-to-1 with `SaltBridgeAssetStager.ASSET_PATH` (`bridge/saltos-lwjgl-bridge.jar`) and `lwjgl-bridge/build.gradle.kts` (`archiveFileName = "saltos-lwjgl-bridge.jar"`), prepended first on the game JVM classpath with `-Dorg.lwjgl.librarypath` and `-Dsaltos.lwjgl.bridge=true`.
+- **Android API 29 (`minSdk = 29`) & Input Normalization (`ControlLayoutConfig.kt`, `TouchHudOverlay.kt`, `GameActivity.kt`):** Zero API > 29 calls without SDK guards (`Files.move` / `StandardCopyOption.ATOMIC_MOVE`, `SOURCE_MOUSE_RELATIVE`, `OnCapturedPointerListener` are API 26+; `LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES` is API 28+). All HUD and hardware input paths emit normalized GLFW actions (`0 = Release`, `1 = Press`, `2 = Repeat`).
+
+## 3. Phase 3 Bugs Found & Fixed
+
+### Fix 1 — Gradle Configuration-Order Crash in `:app` (`android-app/app/build.gradle.kts`)
+- **Finding:** `app/build.gradle.kts` evaluated `project(":lwjgl-bridge").tasks.named("jar")` at top level. Because Gradle evaluates subprojects alphabetically (`:app` before `:lwjgl-bridge`), `:lwjgl-bridge`'s `java-library` plugin is not yet applied during `:app` configuration, causing `UnknownTaskException: Task with name 'jar' not found in project ':lwjgl-bridge'`.
+- **Fix:** Added `evaluationDependsOn(":lwjgl-bridge")` prior to `project(":lwjgl-bridge").tasks.named("jar")` so `:lwjgl-bridge` is guaranteed to configure first before `stageLwjglBridgeJar` wires its `Copy` task and `preBuild` dependency.
+
+### Fix 2 — Frame Pacing Toggle Ignored at Launch (`GameLaunchCoordinator.kt`, `LauncherViewModel.kt`)
+- **Finding:** `AccountAndSettingsScreen` exposed a "Rust Frame Pacing" toggle persisted in `LauncherViewModel` (`uiState.framePacingEnabled`), but `GameLaunchCoordinator.prepareLaunch(...)` hardcoded `enableFramePacing = true` in `LaunchSpec`, silently ignoring the user setting.
+- **Fix:** Added `enableFramePacing: Boolean = true` to `GameLaunchCoordinator.prepareLaunch(...)` (preserving source compatibility for default callers) and passed `enableFramePacing = state.framePacingEnabled` from `LauncherViewModel.launchSelectedInstance()`.
+
+### Fix 3 — Multi-Touch Stuck-Key & Edit-Mode Drag Hardening (`TouchHudOverlay.kt`)
+- **Finding:** While `ACTION_CANCEL`, `onPause()`, `onWindowFocusChanged(false)`, `onDetachedFromWindow()`, `setEditMode()`, and `setPointerCaptureActive(true)` all called `releaseAllInputs()`, two subtle edge cases remained: (1) if an OEM touch driver dropped an intermediate `ACTION_POINTER_UP`, orphaned pointers in `pointerToButton` would remain held after the final `ACTION_UP`; (2) in `handleEditModeTouch()`, lifting the dragging finger while a second finger touched the screen (`ACTION_POINTER_UP`) did not clear `draggingPointerId`.
+- **Fix:** Added `releaseOrphanedHeldPointers(ts)` on `MotionEvent.ACTION_UP` (sweeping any stale non-toggleable held buttons and resetting `lookPointerId` while preserving intentional toggle latches like Sneak) and handled `MotionEvent.ACTION_POINTER_UP` in `handleEditModeTouch()` to cleanly release `draggingPointerId`.
+
+## 4. Remaining Phase 4 Readiness / Action Items
+- Execute the full GitHub Actions CI pipeline (`.github/workflows/ci.yml`) on a runner with Android NDK + Rust + Gradle to verify end-to-end compilation (`cargo-deny`, `cargo-ndk` + 16 KB `readelf` check, `:lwjgl-bridge:jar`, `:mc-engine:testDebugUnitTest`, `:app:assembleDebug`).
+- Register a production Azure App Registration Client ID to replace `LauncherViewModel.DEFAULT_MSA_CLIENT_ID` (`00000000-...`) before closed-beta distribution.
