@@ -206,10 +206,10 @@ class MicrosoftAuthManager(
                 }.getOrNull()
 
                 when (oauthError?.error) {
-                    "authorization_pending" -> continue
+                    "authorization_pending" -> return@use
                     "slow_down" -> {
                         pollIntervalSec += 5
-                        continue
+                        return@use
                     }
                     "expired_token" -> throw AuthException.DeviceCodeExpired(
                         oauthError.errorDescription ?: "Device code expired before sign-in completed."
