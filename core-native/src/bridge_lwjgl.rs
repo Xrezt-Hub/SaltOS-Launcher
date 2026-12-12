@@ -839,6 +839,22 @@ pub fn drain_events_to_jni_listener<'local>(
 // Clean-room LWJGL 3 / GLFW-compatible C-ABI exports
 // ---------------------------------------------------------------------------
 
+/// Returns the active `ANativeWindow*` after detaching any bound EGL window surface,
+/// allowing Vulkan (`vkCreateAndroidSurfaceKHR`) to connect exclusively without
+/// `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`.
+#[no_mangle]
+pub extern "C" fn salt_acquire_vulkan_native_window() -> *mut c_void {
+    let mut state = BRIDGE_STATE.lock();
+    if state.surface.native_window.is_null() {
+        return ptr::null_mut();
+    }
+    if let Some(Err(err)) = plugin_abi::with_active_renderer(|plugin| plugin.detach_surface()) {
+        log::warn!("detach_surface before Vulkan surface creation failed: {err}");
+    }
+    state.egl.phase = EglLifecyclePhase::DisplayInitialized;
+    state.surface.native_window
+}
+
 #[no_mangle]
 pub extern "C" fn salt_glfw_init() -> i32 {
     let mut state = BRIDGE_STATE.lock();

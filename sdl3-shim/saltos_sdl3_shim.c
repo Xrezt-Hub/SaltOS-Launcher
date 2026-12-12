@@ -44,6 +44,7 @@ typedef void (*fn_salt_glfw_swap_interval)(int32_t interval);
 typedef void (*fn_salt_glfw_get_framebuffer_size)(uintptr_t win, int32_t *w, int32_t *h);
 typedef const void *(*fn_salt_glfw_get_proc_address)(const char *name);
 typedef void (*fn_salt_glfw_poll_events)(void);
+typedef void *(*fn_salt_acquire_vulkan_native_window)(void);
 
 static fn_salt_glfw_init p_salt_init = NULL;
 static fn_salt_glfw_terminate p_salt_terminate = NULL;
@@ -55,6 +56,7 @@ static fn_salt_glfw_swap_interval p_salt_swap_interval = NULL;
 static fn_salt_glfw_get_framebuffer_size p_salt_get_fb_size = NULL;
 static fn_salt_glfw_get_proc_address p_salt_get_proc = NULL;
 static fn_salt_glfw_poll_events p_salt_poll_events = NULL;
+static fn_salt_acquire_vulkan_native_window p_salt_acquire_vk_window = NULL;
 static bool g_core_resolved = false;
 
 static void resolve_saltos_core(void) {
@@ -70,6 +72,7 @@ static void resolve_saltos_core(void) {
     p_salt_get_fb_size = (fn_salt_glfw_get_framebuffer_size)dlsym(RTLD_DEFAULT, "salt_glfw_get_framebuffer_size");
     p_salt_get_proc = (fn_salt_glfw_get_proc_address)dlsym(RTLD_DEFAULT, "salt_glfw_get_proc_address");
     p_salt_poll_events = (fn_salt_glfw_poll_events)dlsym(RTLD_DEFAULT, "salt_glfw_poll_events");
+    p_salt_acquire_vk_window = (fn_salt_acquire_vulkan_native_window)dlsym(RTLD_DEFAULT, "salt_acquire_vulkan_native_window");
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +504,8 @@ static void *g_gles_fallback_lib = NULL;
 static void *g_egl_fallback_lib = NULL;
 static bool g_logged_first_swap = false;
 
+SALT_EXPORT void *SDL_GL_GetProcAddress(const char *proc);
+
 SALT_EXPORT SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
     resolve_saltos_core();
     uintptr_t handle = window ? window->core_handle : g_main_window.core_handle;
@@ -508,7 +513,10 @@ SALT_EXPORT SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
     if (p_salt_make_current) {
         rc = p_salt_make_current(handle);
     }
-    SALT_LOG("SDL_GL_CreateContext(handle=%lu) make_current rc=%d", (unsigned long)handle, rc);
+    typedef const unsigned char *(*fn_glGetString)(uint32_t);
+    fn_glGetString p_glGetString = (fn_glGetString)SDL_GL_GetProcAddress("glGetString");
+    const char *gl_ver = (rc != 0 && p_glGetString) ? (const char *)p_glGetString(0x1F02u) : NULL;
+    SALT_LOG("SDL_GL_CreateContext(handle=%lu) make_current rc=%d glVersion=%s", (unsigned long)handle, rc, gl_ver ? gl_ver : "<null>");
     if (rc == 0) {
         SDL_SetError("SaltOS: salt_glfw_make_context_current failed during SDL_GL_CreateContext");
         return NULL;
@@ -622,12 +630,85 @@ SALT_EXPORT const char *const *SDL_Vulkan_GetInstanceExtensions(uint32_t *count)
     if (count) *count = 2;
     return kExts;
 }
+typedef struct SaltVkAndroidSurfaceCreateInfoKHR {
+    int32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    void *window;
+} SaltVkAndroidSurfaceCreateInfoKHR;
+
+typedef void *(*PFN_salt_vkGetInstanceProcAddr)(void *instance, const char *pName);
+typedef int32_t (*PFN_salt_vkCreateAndroidSurfaceKHR)(
+    void *instance,
+    const SaltVkAndroidSurfaceCreateInfoKHR *pCreateInfo,
+    const void *pAllocator,
+    uint64_t *pSurface
+);
+typedef void (*PFN_salt_vkDestroySurfaceKHR)(
+    void *instance,
+    uint64_t surface,
+    const void *pAllocator
+);
+
 SALT_EXPORT bool SDL_Vulkan_CreateSurface(SDL_Window *window, void *instance, const void *allocator, void *surface) {
-    (void)window; (void)instance; (void)allocator; (void)surface;
-    return false;
+    (void)window;
+    if (!instance || !surface) {
+        SDL_SetError("SaltOS: invalid instance or surface pointer in SDL_Vulkan_CreateSurface");
+        return false;
+    }
+    resolve_saltos_core();
+    void *native_win = p_salt_acquire_vk_window ? p_salt_acquire_vk_window() : NULL;
+    if (!native_win) {
+        SALT_LOG("SDL_Vulkan_CreateSurface: no ANativeWindow attached");
+        SDL_SetError("SaltOS: no ANativeWindow attached for Vulkan surface");
+        return false;
+    }
+    PFN_salt_vkGetInstanceProcAddr get_proc =
+        (PFN_salt_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+    if (!get_proc) {
+        SALT_LOG("SDL_Vulkan_CreateSurface: vkGetInstanceProcAddr unavailable");
+        SDL_SetError("SaltOS: vkGetInstanceProcAddr unavailable");
+        return false;
+    }
+    PFN_salt_vkCreateAndroidSurfaceKHR create_fn =
+        (PFN_salt_vkCreateAndroidSurfaceKHR)get_proc(instance, "vkCreateAndroidSurfaceKHR");
+    if (!create_fn) {
+        SALT_LOG("SDL_Vulkan_CreateSurface: vkCreateAndroidSurfaceKHR not found");
+        SDL_SetError("SaltOS: vkCreateAndroidSurfaceKHR not found");
+        return false;
+    }
+    SaltVkAndroidSurfaceCreateInfoKHR info;
+    info.sType = 1000008000; // VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR
+    info.pNext = NULL;
+    info.flags = 0;
+    info.window = native_win;
+    uint64_t vk_surface = 0;
+    int32_t res = create_fn(instance, &info, allocator, &vk_surface);
+    SALT_LOG("SDL_Vulkan_CreateSurface(win=%p) -> vkResult=%d surface=0x%llx",
+             native_win, res, (unsigned long long)vk_surface);
+    if (res != 0 || vk_surface == 0) {
+        SDL_SetError("SaltOS: vkCreateAndroidSurfaceKHR failed");
+        return false;
+    }
+    *(uint64_t *)surface = vk_surface;
+    return true;
 }
+
 SALT_EXPORT void SDL_Vulkan_DestroySurface(void *instance, uint64_t surface, const void *allocator) {
-    (void)instance; (void)surface; (void)allocator;
+    if (!instance || surface == 0) return;
+    PFN_salt_vkGetInstanceProcAddr get_proc =
+        (PFN_salt_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
+    if (!get_proc) return;
+    PFN_salt_vkDestroySurfaceKHR destroy_fn =
+        (PFN_salt_vkDestroySurfaceKHR)get_proc(instance, "vkDestroySurfaceKHR");
+    if (destroy_fn) {
+        destroy_fn(instance, surface, allocator);
+    }
+}
+
+SALT_EXPORT bool SDL_Vulkan_GetPresentationSupport(void *instance, void *physicalDevice, uint32_t queueFamilyIndex) {
+    (void)instance; (void)physicalDevice; (void)queueFamilyIndex;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1669,7 +1750,6 @@ SALT_SDL_STUB(SDL_UpdateWindowSurfaceRects)
 SALT_SDL_STUB(SDL_UpdateYUVTexture)
 SALT_SDL_STUB(SDL_UploadToGPUBuffer)
 SALT_SDL_STUB(SDL_UploadToGPUTexture)
-SALT_SDL_STUB(SDL_Vulkan_GetPresentationSupport)
 SALT_SDL_STUB(SDL_WaitAndAcquireGPUSwapchainTexture)
 SALT_SDL_STUB(SDL_WaitAsyncIOResult)
 SALT_SDL_STUB(SDL_WaitForGPUFences)

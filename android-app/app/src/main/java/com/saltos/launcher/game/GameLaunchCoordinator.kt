@@ -484,6 +484,7 @@ class GameLaunchCoordinator(
         args += "-Dorg.lwjgl.opengl.contextAPI=native"
         args += "-Dorg.lwjgl.opengl.libname=libSDL3.so"
         args += "-Dorg.lwjgl.egl.libname=libEGL.so"
+        args += "-Dorg.lwjgl.vulkan.libname=libvulkan.so"
         args += "-Djna.tmpdir=$jvmTmpDir"
         args += "-Djna.boot.library.path=$nativeSearchPaths"
         args += "-Djna.nosys=false"
