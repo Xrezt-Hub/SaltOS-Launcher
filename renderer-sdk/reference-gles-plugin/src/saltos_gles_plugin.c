@@ -233,6 +233,9 @@ static int32_t gles_attach_surface(
         plugin_log(ctx, SALT_LOG_WARN, "eglMakeCurrent on attach_surface returned false.");
     } else {
         eglSwapInterval(ctx->display, ctx->swap_interval);
+        // Release context from the Android UI thread so the JVM render thread
+        // can bind it via gles_make_current() without EGL_BAD_ACCESS.
+        eglMakeCurrent(ctx->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     }
     return 0;
 }

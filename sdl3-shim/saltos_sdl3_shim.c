@@ -10,15 +10,23 @@
 #include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #ifdef __ANDROID__
 #include <android/log.h>
-#define SALT_LOG(fmt, ...) __android_log_print(ANDROID_LOG_INFO, "SaltOS-SDL3", fmt, ##__VA_ARGS__)
+#define SALT_LOG(fmt, ...) do { \
+    __android_log_print(ANDROID_LOG_INFO, "SaltOS-SDL3", fmt, ##__VA_ARGS__); \
+    fprintf(stderr, "[SaltOS-SDL3] " fmt "\n", ##__VA_ARGS__); \
+    fflush(stderr); \
+} while (0)
 #else
-#define SALT_LOG(fmt, ...) ((void)0)
+#define SALT_LOG(fmt, ...) do { \
+    fprintf(stderr, "[SaltOS-SDL3] " fmt "\n", ##__VA_ARGS__); \
+    fflush(stderr); \
+} while (0)
 #endif
 
 #define SALT_EXPORT __attribute__((visibility("default")))
@@ -423,6 +431,15 @@ SALT_EXPORT SDL_Window *SDL_CreateWindowWithProperties(SDL_PropertiesID props) {
     int h = (int)SDL_GetNumberProperty(props, "SDL.window.create.height", 720);
     const char *title = SDL_GetStringProperty(props, "SDL.window.create.title", "Minecraft");
     SDL_WindowFlags flags = (SDL_WindowFlags)SDL_GetNumberProperty(props, "SDL.window.create.flags", 0);
+    if (SDL_GetBooleanProperty(props, "SDL.window.create.opengl", false)) {
+        flags |= 0x0000000000000002ULL; // SDL_WINDOW_OPENGL
+    }
+    if (SDL_GetBooleanProperty(props, "SDL.window.create.vulkan", false)) {
+        flags |= 0x0000000010000000ULL; // SDL_WINDOW_VULKAN
+    }
+    if (SDL_GetBooleanProperty(props, "SDL.window.create.fullscreen", false)) {
+        flags |= 0x0000000000000001ULL; // SDL_WINDOW_FULLSCREEN
+    }
     return SDL_CreateWindow(title, w, h, flags);
 }
 
@@ -480,11 +497,21 @@ SALT_EXPORT bool SDL_GL_GetAttribute(int attr, int *value) {
 }
 SALT_EXPORT void SDL_GL_ResetAttributes(void) { memset(g_gl_attrs, 0, sizeof(g_gl_attrs)); }
 
+static void *g_gles_fallback_lib = NULL;
+static void *g_egl_fallback_lib = NULL;
+static bool g_logged_first_swap = false;
+
 SALT_EXPORT SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
     resolve_saltos_core();
     uintptr_t handle = window ? window->core_handle : g_main_window.core_handle;
+    int32_t rc = 1;
     if (p_salt_make_current) {
-        p_salt_make_current(handle);
+        rc = p_salt_make_current(handle);
+    }
+    SALT_LOG("SDL_GL_CreateContext(handle=%lu) make_current rc=%d", (unsigned long)handle, rc);
+    if (rc == 0) {
+        SDL_SetError("SaltOS: salt_glfw_make_context_current failed during SDL_GL_CreateContext");
+        return NULL;
     }
     g_current_gl_context = &g_gl_context;
     g_current_gl_window = window ? window : &g_main_window;
@@ -499,7 +526,14 @@ SALT_EXPORT bool SDL_GL_MakeCurrent(SDL_Window *window, SDL_GLContext context) {
     g_current_gl_window = window;
     g_current_gl_context = context;
     if (p_salt_make_current) {
-        return p_salt_make_current(window && context ? window->core_handle : 0) != 0;
+        uintptr_t handle = (window && context) ? window->core_handle : 0;
+        int32_t rc = p_salt_make_current(handle);
+        if (rc == 0) {
+            SALT_LOG("SDL_GL_MakeCurrent(handle=%lu) FAILED", (unsigned long)handle);
+            SDL_SetError("SaltOS: salt_glfw_make_context_current failed");
+            return false;
+        }
+        return true;
     }
     return true;
 }
@@ -517,6 +551,10 @@ SALT_EXPORT bool SDL_GL_GetSwapInterval(int *interval) {
 }
 SALT_EXPORT bool SDL_GL_SwapWindow(SDL_Window *window) {
     resolve_saltos_core();
+    if (!g_logged_first_swap) {
+        g_logged_first_swap = true;
+        SALT_LOG("SDL_GL_SwapWindow: first frame swap");
+    }
     if (p_salt_swap_buffers) {
         return p_salt_swap_buffers(window ? window->core_handle : g_main_window.core_handle) != 0;
     }
@@ -529,7 +567,23 @@ SALT_EXPORT void *SDL_GL_GetProcAddress(const char *proc) {
         const void *addr = p_salt_get_proc(proc);
         if (addr) return (void *)addr;
     }
-    return dlsym(RTLD_DEFAULT, proc);
+    void *sym = dlsym(RTLD_DEFAULT, proc);
+    if (sym) return sym;
+    if (!g_gles_fallback_lib) {
+        g_gles_fallback_lib = dlopen("libGLESv3.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (g_gles_fallback_lib) {
+        sym = dlsym(g_gles_fallback_lib, proc);
+        if (sym) return sym;
+    }
+    if (!g_egl_fallback_lib) {
+        g_egl_fallback_lib = dlopen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (g_egl_fallback_lib) {
+        sym = dlsym(g_egl_fallback_lib, proc);
+        if (sym) return sym;
+    }
+    return NULL;
 }
 // LWJGL org.lwjgl.opengl.GL.create() lookup entrypoints when
 // -Dorg.lwjgl.opengl.libname=libSDL3.so is configured on Android.
@@ -659,3 +713,75 @@ SALT_EXPORT int SDL_GetPowerInfo(int *seconds, int *percent) {
     if (percent) *percent = 100;
     return 0; // SDL_POWERSTATE_UNKNOWN
 }
+
+// ---------------------------------------------------------------------------
+// Additional SDL3 Window, Surface, Keyboard & Gamepad Compatibility Stubs
+// ---------------------------------------------------------------------------
+SALT_EXPORT const SDL_DisplayMode *SDL_GetWindowFullscreenMode(SDL_Window *window) {
+    (void)window;
+    refresh_surface_dimensions();
+    return &g_display_mode;
+}
+SALT_EXPORT bool SDL_RestoreWindow(SDL_Window *window) { (void)window; return true; }
+SALT_EXPORT bool SDL_MaximizeWindow(SDL_Window *window) { (void)window; return true; }
+SALT_EXPORT bool SDL_MinimizeWindow(SDL_Window *window) { (void)window; return true; }
+SALT_EXPORT bool SDL_SetWindowMinimumSize(SDL_Window *window, int min_w, int min_h) {
+    (void)window; (void)min_w; (void)min_h; return true;
+}
+SALT_EXPORT bool SDL_SetWindowMaximumSize(SDL_Window *window, int max_w, int max_h) {
+    (void)window; (void)max_w; (void)max_h; return true;
+}
+SALT_EXPORT bool SDL_GetWindowBordersSize(SDL_Window *window, int *top, int *left, int *bottom, int *right) {
+    (void)window;
+    if (top) *top = 0;
+    if (left) *left = 0;
+    if (bottom) *bottom = 0;
+    if (right) *right = 0;
+    return true;
+}
+
+typedef struct SDL_SurfaceStub {
+    uint32_t flags;
+    SDL_PixelFormat format;
+    int w;
+    int h;
+    int pitch;
+    void *pixels;
+} SDL_SurfaceStub;
+
+SALT_EXPORT void *SDL_CreateSurface(int width, int height, SDL_PixelFormat format) {
+    SDL_SurfaceStub *s = (SDL_SurfaceStub *)calloc(1, sizeof(SDL_SurfaceStub));
+    if (s) { s->w = width; s->h = height; s->format = format; s->pitch = width * 4; }
+    return s;
+}
+SALT_EXPORT void *SDL_CreateSurfaceFrom(int width, int height, SDL_PixelFormat format, void *pixels, int pitch) {
+    SDL_SurfaceStub *s = (SDL_SurfaceStub *)calloc(1, sizeof(SDL_SurfaceStub));
+    if (s) { s->w = width; s->h = height; s->format = format; s->pixels = pixels; s->pitch = pitch; }
+    return s;
+}
+SALT_EXPORT void SDL_DestroySurface(void *surface) { free(surface); }
+
+SALT_EXPORT const char *SDL_GetKeyName(uint32_t key) {
+    (void)key;
+    return "";
+}
+SALT_EXPORT const char *SDL_GetScancodeName(int scancode) {
+    (void)scancode;
+    return "";
+}
+SALT_EXPORT uint32_t SDL_GetKeyFromScancode(int scancode, SDL_Keymod modstate, bool key_event) {
+    (void)modstate; (void)key_event;
+    return (uint32_t)scancode;
+}
+SALT_EXPORT int SDL_GetScancodeFromKey(uint32_t key, SDL_Keymod *modstate) {
+    if (modstate) *modstate = 0;
+    return (int)key;
+}
+
+SALT_EXPORT bool SDL_HasGamepad(void) { return false; }
+SALT_EXPORT uint32_t *SDL_GetGamepads(int *count) {
+    uint32_t *arr = (uint32_t *)calloc(1, sizeof(uint32_t));
+    if (count) *count = 0;
+    return arr;
+}
+SALT_EXPORT const char *SDL_GetGamepadName(void *gamepad) { (void)gamepad; return NULL; }

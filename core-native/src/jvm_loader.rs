@@ -387,6 +387,14 @@ pub fn launch_in_process_jvm(config: &JvmLaunchConfig) -> Result<(), JvmLoaderEr
         &config.main_class,
         &config.app_args,
     );
+    match &invoke_result {
+        Ok(()) => eprintln!("[SaltOS JVM] main() returned cleanly"),
+        Err(err) => eprintln!("[SaltOS JVM] main() failed: {err}"),
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::fflush(ptr::null_mut());
+    }
 
     // Always attempt clean JVM shutdown after main() returns.
     // SAFETY: `raw_vm` is a valid non-null `JavaVM*` created by `JNI_CreateJavaVM` above;

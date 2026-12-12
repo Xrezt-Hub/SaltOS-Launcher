@@ -460,6 +460,9 @@ pub fn attach_native_window(
                 state.egl.phase = EglLifecyclePhase::DisplayInitialized;
                 return Err(BridgeError::RendererPluginFailed(err.to_string()));
             }
+            // Ensure the Android UI thread does not hold the EGL context current,
+            // so the JVM render thread can claim it without EGL_BAD_ACCESS.
+            release_current_thread_egl_context();
         }
     }
 
@@ -499,6 +502,44 @@ pub fn detach_native_window() {
     release_window_locked(&mut state);
     state.egl.phase = EglLifecyclePhase::DisplayInitialized;
 }
+
+
+/// Releases any EGL context bound to the calling thread (e.g. Android UI thread after
+/// `attach_surface`, or a JVM thread detaching via `salt_glfw_make_context_current(0)`),
+/// preventing `EGL_BAD_ACCESS` when the render thread claims the context.
+#[cfg(target_os = "android")]
+fn release_current_thread_egl_context() {
+    type EglGetCurrentDisplayFn = unsafe extern "C" fn() -> *mut c_void;
+    type EglMakeCurrentFn =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32;
+
+    unsafe {
+        let lib_name = CStr::from_bytes_with_nul_unchecked(b"libEGL.so\0");
+        let handle = libc::dlopen(lib_name.as_ptr(), libc::RTLD_LAZY);
+        if handle.is_null() {
+            return;
+        }
+        let get_dpy_sym = libc::dlsym(
+            handle,
+            CStr::from_bytes_with_nul_unchecked(b"eglGetCurrentDisplay\0").as_ptr(),
+        );
+        let make_cur_sym = libc::dlsym(
+            handle,
+            CStr::from_bytes_with_nul_unchecked(b"eglMakeCurrent\0").as_ptr(),
+        );
+        if !get_dpy_sym.is_null() && !make_cur_sym.is_null() {
+            let get_dpy: EglGetCurrentDisplayFn = std::mem::transmute(get_dpy_sym);
+            let make_cur: EglMakeCurrentFn = std::mem::transmute(make_cur_sym);
+            let dpy = get_dpy();
+            if !dpy.is_null() {
+                let _ = make_cur(dpy, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn release_current_thread_egl_context() {}
 
 fn release_raw_window(native_window: *mut c_void) {
     if !native_window.is_null() {
@@ -850,6 +891,7 @@ pub extern "C" fn salt_glfw_destroy_window(window: usize) {
 pub extern "C" fn salt_glfw_make_context_current(window: usize) -> i32 {
     let mut state = BRIDGE_STATE.lock();
     if window == 0 {
+        release_current_thread_egl_context();
         state.egl.phase = EglLifecyclePhase::SurfaceBound;
         return 1;
     }
@@ -859,6 +901,7 @@ pub extern "C" fn salt_glfw_make_context_current(window: usize) -> i32 {
             1
         }
         Some(Err(err)) => {
+            eprintln!("[SaltOS EGL] salt_glfw_make_context_current failed: {err}");
             log::error!("salt_glfw_make_context_current failed: {err}");
             0
         }
