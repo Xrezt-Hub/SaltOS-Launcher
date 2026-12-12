@@ -1128,6 +1128,54 @@ pub extern "C" fn salt_glfw_poll_events() {
     }
 }
 
+/// Magic header (`'SALT'`) for `SaltosCoreApiTable` cross-DSO handoff.
+pub const SALTOS_CORE_API_MAGIC: u32 = 0x5341_4C54;
+/// ABI version for `SaltosCoreApiTable`.
+pub const SALTOS_CORE_API_VERSION: u32 = 1;
+
+/// C-ABI function table published to `SALTOS_CORE_API_PTR` before JVM launch so
+/// `libSDL3.so` (loaded by HotSpot in a separate Android linker namespace) can
+/// bind directly to `libsaltos_core.so` without relying on `RTLD_DEFAULT`.
+#[repr(C)]
+pub struct SaltosCoreApiTable {
+    pub magic: u32,
+    pub version: u32,
+    pub init: extern "C" fn() -> i32,
+    pub terminate: extern "C" fn(),
+    pub create_window: extern "C" fn(i32, i32) -> usize,
+    pub destroy_window: extern "C" fn(usize),
+    pub make_current: extern "C" fn(usize) -> i32,
+    pub swap_buffers: extern "C" fn(usize) -> i32,
+    pub swap_interval: extern "C" fn(i32),
+    pub get_fb_size: unsafe extern "C" fn(usize, *mut i32, *mut i32),
+    pub get_proc: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    pub poll_events: extern "C" fn(),
+    pub acquire_vk_window: extern "C" fn() -> *mut c_void,
+}
+
+static SALTOS_CORE_API_TABLE: SaltosCoreApiTable = SaltosCoreApiTable {
+    magic: SALTOS_CORE_API_MAGIC,
+    version: SALTOS_CORE_API_VERSION,
+    init: salt_glfw_init,
+    terminate: salt_glfw_terminate,
+    create_window: salt_glfw_create_window,
+    destroy_window: salt_glfw_destroy_window,
+    make_current: salt_glfw_make_context_current,
+    swap_buffers: salt_glfw_swap_buffers,
+    swap_interval: salt_glfw_swap_interval,
+    get_fb_size: salt_glfw_get_framebuffer_size,
+    get_proc: salt_glfw_get_proc_address,
+    poll_events: salt_glfw_poll_events,
+    acquire_vk_window: salt_acquire_vulkan_native_window,
+};
+
+/// Publishes the process-local address of `SALTOS_CORE_API_TABLE` to the
+/// `SALTOS_CORE_API_PTR` environment variable prior to `JNI_CreateJavaVM`.
+pub fn publish_core_api_table_env() {
+    let addr = (&SALTOS_CORE_API_TABLE as *const SaltosCoreApiTable) as usize;
+    std::env::set_var("SALTOS_CORE_API_PTR", format!("{addr:x}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

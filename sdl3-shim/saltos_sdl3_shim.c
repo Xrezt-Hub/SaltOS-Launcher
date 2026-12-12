@@ -59,20 +59,61 @@ static fn_salt_glfw_poll_events p_salt_poll_events = NULL;
 static fn_salt_acquire_vulkan_native_window p_salt_acquire_vk_window = NULL;
 static bool g_core_resolved = false;
 
+typedef struct SaltosCoreApiTable {
+    uint32_t magic;
+    uint32_t version;
+    fn_salt_glfw_init init;
+    fn_salt_glfw_terminate terminate;
+    fn_salt_glfw_create_window create_window;
+    fn_salt_glfw_destroy_window destroy_window;
+    fn_salt_glfw_make_context_current make_current;
+    fn_salt_glfw_swap_buffers swap_buffers;
+    fn_salt_glfw_swap_interval swap_interval;
+    fn_salt_glfw_get_framebuffer_size get_fb_size;
+    fn_salt_glfw_get_proc_address get_proc;
+    fn_salt_glfw_poll_events poll_events;
+    fn_salt_acquire_vulkan_native_window acquire_vk_window;
+} SaltosCoreApiTable;
+
 static void resolve_saltos_core(void) {
     if (g_core_resolved) return;
     g_core_resolved = true;
-    p_salt_init = (fn_salt_glfw_init)dlsym(RTLD_DEFAULT, "salt_glfw_init");
-    p_salt_terminate = (fn_salt_glfw_terminate)dlsym(RTLD_DEFAULT, "salt_glfw_terminate");
-    p_salt_create_window = (fn_salt_glfw_create_window)dlsym(RTLD_DEFAULT, "salt_glfw_create_window");
-    p_salt_destroy_window = (fn_salt_glfw_destroy_window)dlsym(RTLD_DEFAULT, "salt_glfw_destroy_window");
-    p_salt_make_current = (fn_salt_glfw_make_context_current)dlsym(RTLD_DEFAULT, "salt_glfw_make_context_current");
-    p_salt_swap_buffers = (fn_salt_glfw_swap_buffers)dlsym(RTLD_DEFAULT, "salt_glfw_swap_buffers");
-    p_salt_swap_interval = (fn_salt_glfw_swap_interval)dlsym(RTLD_DEFAULT, "salt_glfw_swap_interval");
-    p_salt_get_fb_size = (fn_salt_glfw_get_framebuffer_size)dlsym(RTLD_DEFAULT, "salt_glfw_get_framebuffer_size");
-    p_salt_get_proc = (fn_salt_glfw_get_proc_address)dlsym(RTLD_DEFAULT, "salt_glfw_get_proc_address");
-    p_salt_poll_events = (fn_salt_glfw_poll_events)dlsym(RTLD_DEFAULT, "salt_glfw_poll_events");
-    p_salt_acquire_vk_window = (fn_salt_acquire_vulkan_native_window)dlsym(RTLD_DEFAULT, "salt_acquire_vulkan_native_window");
+
+    const char *ptr_env = getenv("SALTOS_CORE_API_PTR");
+    if (ptr_env && ptr_env[0] != '\0') {
+        uintptr_t addr = (uintptr_t)strtoull(ptr_env, NULL, 16);
+        const SaltosCoreApiTable *tbl = (const SaltosCoreApiTable *)addr;
+        if (tbl && tbl->magic == 0x53414C54u && tbl->version == 1u) {
+            p_salt_init = tbl->init;
+            p_salt_terminate = tbl->terminate;
+            p_salt_create_window = tbl->create_window;
+            p_salt_destroy_window = tbl->destroy_window;
+            p_salt_make_current = tbl->make_current;
+            p_salt_swap_buffers = tbl->swap_buffers;
+            p_salt_swap_interval = tbl->swap_interval;
+            p_salt_get_fb_size = tbl->get_fb_size;
+            p_salt_get_proc = tbl->get_proc;
+            p_salt_poll_events = tbl->poll_events;
+            p_salt_acquire_vk_window = tbl->acquire_vk_window;
+            SALT_LOG("resolve_saltos_core: bound via SALTOS_CORE_API_PTR=%p", (const void *)tbl);
+            return;
+        }
+    }
+
+    void *core_handle = dlopen("libsaltos_core.so", RTLD_NOW | RTLD_NOLOAD);
+    void *lookup = core_handle ? core_handle : RTLD_DEFAULT;
+    p_salt_init = (fn_salt_glfw_init)dlsym(lookup, "salt_glfw_init");
+    p_salt_terminate = (fn_salt_glfw_terminate)dlsym(lookup, "salt_glfw_terminate");
+    p_salt_create_window = (fn_salt_glfw_create_window)dlsym(lookup, "salt_glfw_create_window");
+    p_salt_destroy_window = (fn_salt_glfw_destroy_window)dlsym(lookup, "salt_glfw_destroy_window");
+    p_salt_make_current = (fn_salt_glfw_make_context_current)dlsym(lookup, "salt_glfw_make_context_current");
+    p_salt_swap_buffers = (fn_salt_glfw_swap_buffers)dlsym(lookup, "salt_glfw_swap_buffers");
+    p_salt_swap_interval = (fn_salt_glfw_swap_interval)dlsym(lookup, "salt_glfw_swap_interval");
+    p_salt_get_fb_size = (fn_salt_glfw_get_framebuffer_size)dlsym(lookup, "salt_glfw_get_framebuffer_size");
+    p_salt_get_proc = (fn_salt_glfw_get_proc_address)dlsym(lookup, "salt_glfw_get_proc_address");
+    p_salt_poll_events = (fn_salt_glfw_poll_events)dlsym(lookup, "salt_glfw_poll_events");
+    p_salt_acquire_vk_window = (fn_salt_acquire_vulkan_native_window)dlsym(lookup, "salt_acquire_vulkan_native_window");
+    SALT_LOG("resolve_saltos_core: fallback lookup=%p make_current=%p", core_handle, (void *)(uintptr_t)p_salt_make_current);
 }
 
 // ---------------------------------------------------------------------------
@@ -509,14 +550,12 @@ SALT_EXPORT void *SDL_GL_GetProcAddress(const char *proc);
 SALT_EXPORT SDL_GLContext SDL_GL_CreateContext(SDL_Window *window) {
     resolve_saltos_core();
     uintptr_t handle = window ? window->core_handle : g_main_window.core_handle;
-    int32_t rc = 1;
-    if (p_salt_make_current) {
-        rc = p_salt_make_current(handle);
-    }
+    int32_t rc = p_salt_make_current ? p_salt_make_current(handle) : 0;
     typedef const unsigned char *(*fn_glGetString)(uint32_t);
     fn_glGetString p_glGetString = (fn_glGetString)SDL_GL_GetProcAddress("glGetString");
     const char *gl_ver = (rc != 0 && p_glGetString) ? (const char *)p_glGetString(0x1F02u) : NULL;
-    SALT_LOG("SDL_GL_CreateContext(handle=%lu) make_current rc=%d glVersion=%s", (unsigned long)handle, rc, gl_ver ? gl_ver : "<null>");
+    SALT_LOG("SDL_GL_CreateContext(handle=%lu) core_bound=%d make_current rc=%d glVersion=%s",
+             (unsigned long)handle, p_salt_make_current ? 1 : 0, rc, gl_ver ? gl_ver : "<null>");
     if (rc == 0) {
         SDL_SetError("SaltOS: salt_glfw_make_context_current failed during SDL_GL_CreateContext");
         return NULL;

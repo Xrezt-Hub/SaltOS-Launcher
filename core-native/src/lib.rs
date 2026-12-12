@@ -304,6 +304,8 @@ pub extern "system" fn Java_com_saltos_launcher_nativebridge_NativeBridge_launch
             Some(PathBuf::from(working_dir_str))
         };
 
+        bridge_lwjgl::publish_core_api_table_env();
+
         let config = JvmLaunchConfig {
             libjvm_path,
             library_search_paths,
@@ -362,9 +364,7 @@ pub extern "system" fn Java_com_saltos_launcher_nativebridge_NativeBridge_onSurf
             // SAFETY: `env.get_raw()` and `surface.as_raw()` are valid JNI pointers
             // for the duration of this call; `ANativeWindow_fromSurface` acquires a
             // native reference owned by `bridge_lwjgl` until `detach_native_window`.
-            let raw = unsafe {
-                ndk_sys::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast())
-            };
+            let raw = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_raw().cast(), surface.as_raw().cast()) };
             if raw.is_null() {
                 return Err((
                     STATUS_ERR_SURFACE_ERROR,
