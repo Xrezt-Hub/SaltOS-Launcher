@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Xrezt-Hub. All rights reserved.
-// Proprietary and confidential. Unauthorized copying, distribution, or strictly prohibited.
+// Proprietary and confidential. Unauthorized copying, distribution, or
+// modification of this file, via any medium, is strictly prohibited.
 
 plugins {
     id("com.android.application")
@@ -88,8 +89,23 @@ android {
     }
 }
 
+val buildMissingLwjglVma by tasks.registering(Exec::class) {
+    group = "saltos"
+    description = "Cross-compiles Android arm64-v8a liblwjgl_vma.so (16 KB ELF) if missing from jniLibs."
+    val scriptFile = rootProject.file("../scripts/build_lwjgl_vma.sh")
+    val outSo = file("src/main/jniLibs/arm64-v8a/liblwjgl_vma.so")
+    onlyIf {
+        !outSo.isFile &&
+            scriptFile.isFile &&
+            (!System.getenv("ANDROID_NDK_ROOT").isNullOrBlank() ||
+                !System.getenv("ANDROID_NDK_HOME").isNullOrBlank())
+    }
+    commandLine("bash", scriptFile.absolutePath, outSo.absolutePath)
+}
+
 tasks.named("preBuild") {
     dependsOn(stageLwjglBridgeJar)
+    dependsOn(buildMissingLwjglVma)
 }
 
 dependencies {
