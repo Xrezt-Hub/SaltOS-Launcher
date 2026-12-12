@@ -4,12 +4,15 @@
 
 package com.saltos.launcher
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.ViewGroup
@@ -252,7 +255,8 @@ class MainActivity : ComponentActivity() {
         val maxModified = newerFiles.maxOf { it.lastModified() }
         lastDisplayedGameLogMs = maxOf(lastDisplayedGameLogMs, maxModified)
 
-        val sections = newerFiles.take(4).mapNotNull { file ->
+        val exitInfoSection = readLatestGameExitInfo()
+        val fileSections = newerFiles.take(4).mapNotNull { file ->
             runCatching {
                 val text = file.readText(Charsets.UTF_8).trim()
                 if (text.isBlank()) return@runCatching null
@@ -264,7 +268,51 @@ class MainActivity : ComponentActivity() {
                 "=== ${file.name} ===\n$tail"
             }.getOrNull()
         }
+        val sections = buildList {
+            if (!exitInfoSection.isNullOrBlank()) add(exitInfoSection)
+            addAll(fileSections)
+        }
         return sections.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+    }
+
+    private fun readLatestGameExitInfo(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+            val reasons = am.getHistoricalProcessExitReasons(packageName, 0, 8)
+            val gameExit = reasons.firstOrNull { it.processName.endsWith(":game") }
+                ?: reasons.firstOrNull()
+                ?: return null
+            val reasonName = when (gameExit.reason) {
+                ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+                ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+                ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY (OOM/LMK)"
+                ApplicationExitInfo.REASON_CRASH -> "CRASH (Java/ART)"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE (SIGSEGV/SIGABRT)"
+                ApplicationExitInfo.REASON_ANR -> "ANR"
+                ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INIT_FAILURE"
+                ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                else -> "REASON_${gameExit.reason}"
+            }
+            val sb = StringBuilder()
+            sb.appendLine("=== Android :game Process Exit Info ===")
+            sb.appendLine("Process: ${gameExit.processName} (pid=${gameExit.pid})")
+            sb.appendLine("Reason: $reasonName | Status/Signal: ${gameExit.status}")
+            sb.appendLine("Memory: PSS=${gameExit.pss / 1024} MB, RSS=${gameExit.rss / 1024} MB")
+            if (!gameExit.description.isNullOrBlank()) {
+                sb.appendLine("Description: ${gameExit.description}")
+            }
+            runCatching {
+                gameExit.traceInputStream?.bufferedReader()?.use { reader ->
+                    val trace = reader.readText().trim()
+                    if (trace.isNotBlank()) {
+                        sb.appendLine("--- Native/System Trace ---")
+                        sb.appendLine(trace.take(6000))
+                    }
+                }
+            }
+            sb.toString().trim()
+        }.getOrNull()
     }
 
     private fun formatStackTrace(t: Throwable): String {
