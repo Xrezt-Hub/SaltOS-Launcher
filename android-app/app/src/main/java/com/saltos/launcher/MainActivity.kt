@@ -256,6 +256,7 @@ class MainActivity : ComponentActivity() {
         lastDisplayedGameLogMs = maxOf(lastDisplayedGameLogMs, maxModified)
 
         val exitInfoSection = readLatestGameExitInfo()
+        val logcatSection = readRecentAppLogcat()
         val fileSections = newerFiles.take(4).mapNotNull { file ->
             runCatching {
                 val text = file.readText(Charsets.UTF_8).trim()
@@ -270,6 +271,7 @@ class MainActivity : ComponentActivity() {
         }
         val sections = buildList {
             if (!exitInfoSection.isNullOrBlank()) add(exitInfoSection)
+            if (!logcatSection.isNullOrBlank()) add(logcatSection)
             addAll(fileSections)
         }
         return sections.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
@@ -312,6 +314,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
             sb.toString().trim()
+        }.getOrNull()
+    }
+
+
+    private fun readRecentAppLogcat(): String? {
+        return runCatching {
+            val proc = ProcessBuilder("logcat", "-d", "-v", "brief", "-t", "120")
+                .redirectErrorStream(true)
+                .start()
+            val text = proc.inputStream.bufferedReader().use { it.readText().trim() }
+            proc.waitFor()
+            if (text.isBlank()) return@runCatching null
+            val tail = if (text.length > 8_000) text.takeLast(8_000) else text
+            "=== App Logcat (last 120 lines) ===\n$tail"
         }.getOrNull()
     }
 
