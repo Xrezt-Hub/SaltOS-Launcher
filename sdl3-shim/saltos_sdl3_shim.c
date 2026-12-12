@@ -531,6 +531,14 @@ SALT_EXPORT void *SDL_GL_GetProcAddress(const char *proc) {
     }
     return dlsym(RTLD_DEFAULT, proc);
 }
+// LWJGL org.lwjgl.opengl.GL.create() lookup entrypoints when
+// -Dorg.lwjgl.opengl.libname=libSDL3.so is configured on Android.
+SALT_EXPORT void *glXGetProcAddress(const char *proc) {
+    return SDL_GL_GetProcAddress(proc);
+}
+SALT_EXPORT void *glXGetProcAddressARB(const char *proc) {
+    return SDL_GL_GetProcAddress(proc);
+}
 SALT_EXPORT bool SDL_GL_ExtensionSupported(const char *extension) {
     (void)extension;
     return false;
