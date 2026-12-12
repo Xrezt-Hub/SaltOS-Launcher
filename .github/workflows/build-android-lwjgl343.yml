@@ -76,8 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/work"
-          curl -fsSL -o freetype.tar.xz "https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz"
-          tar -xf freetype.tar.xz
+          git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git freetype-2.13.3
           cmake -S freetype-2.13.3 -B freetype-build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -138,8 +137,10 @@ jobs:
             -DSHADERC_SKIP_EXAMPLES=ON \
             -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
             -DENABLE_GLSLANG_BINARIES=OFF \
+            -DENABLE_CTEST=OFF \
             -DSPIRV_SKIP_EXECUTABLES=ON \
             -DSPIRV_SKIP_TESTS=ON \
+            -DSPIRV_WERROR=OFF \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname,libshaderc.so"
           cmake --build shaderc-build --target shaderc_shared -j"$(nproc)"
           SHADERC_SO="$(find shaderc-build -name 'libshaderc_shared.so' | head -n1)"
