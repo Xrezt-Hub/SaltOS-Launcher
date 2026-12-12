@@ -475,6 +475,9 @@ class GameLaunchCoordinator(
         val jvmTmpDir = File(context.cacheDir, "jvm_tmp").apply { mkdirs() }.canonicalPath
         args += "-Djava.home=$runtimeRoot"
         args += "-Djava.io.tmpdir=$jvmTmpDir"
+        // Use copy-on-write fork() instead of posix_spawn (libandroid-spawn.so vfork),
+        // which shares memory with the parent and wipes HotSpot's SIGSEGV handler in ART libsigchain.
+        args += "-Djdk.lang.Process.launchMechanism=FORK"
         args += "-Djava.library.path=$nativeSearchPaths"
         args += "-Dorg.lwjgl.librarypath=$nativeSearchPaths"
         args += "-Dorg.lwjgl.system.allocator=system"
