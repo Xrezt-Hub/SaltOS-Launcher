@@ -477,6 +477,7 @@ class GameLaunchCoordinator(
         args += "-Djava.io.tmpdir=$jvmTmpDir"
         args += "-Djava.library.path=$nativeSearchPaths"
         args += "-Dorg.lwjgl.librarypath=$nativeSearchPaths"
+        args += "-Dorg.lwjgl.system.allocator=system"
         args += "-Djna.tmpdir=$jvmTmpDir"
         args += "-Djna.boot.library.path=$nativeSearchPaths"
         args += "-Djna.nosys=false"
@@ -512,6 +513,10 @@ class GameLaunchCoordinator(
                 (token == "-p" || token == "--module-path") && idx + 1 < substitutedProfileArgs.size -> {
                     args += "-Djdk.module.path=${substitutedProfileArgs[idx + 1]}"
                     idx += 2
+                }
+                token.startsWith("-Djava.library.path=") -> {
+                    // Preserve SaltOS ordered nativeSearchPaths (staged APK natives + JDK + plugin)
+                    idx += 1
                 }
                 else -> {
                     args += token
